@@ -11,13 +11,12 @@ section .text
 
 start:
     ; Shrink memory block to release memory for DPMI
-    ; Keep ~2KB for our program
-    mov ax, cs
-    mov es, ax
-    mov bx, 128             ; 2KB in paragraphs
+    push cs
+    pop es
+    mov bx, 256             ; 4KB in paragraphs 
     mov ah, 0x4A
     int 0x21
-    ; Ignore errors - we just need to try
+    ; Ignore errors
     
     ; Print banner
     mov dx, msg_banner
@@ -40,33 +39,113 @@ start:
     mov [dpmi_entry], di
     mov [dpmi_entry+2], es
     
-    ; Check 32-bit support
-    test bx, 1
-    jz .no_32bit
-    
+    ; Print DPMI info
     mov dx, msg_dpmi_ok
     mov ah, 9
     int 0x21
+    
+    ; Print flags
+    mov dx, msg_flags
+    mov ah, 9
+    int 0x21
+    mov ax, [dpmi_flags]
+    call print_hex16
+    mov dx, msg_crlf
+    mov ah, 9
+    int 0x21
+    
+    ; Print para
+    mov dx, msg_para
+    mov ah, 9
+    int 0x21
+    mov ax, [dpmi_para]
+    call print_hex16
+    mov dx, msg_crlf
+    mov ah, 9
+    int 0x21
+    
+    ; Print entry
+    mov dx, msg_entry
+    mov ah, 9
+    int 0x21
+    mov ax, [dpmi_entry+2]
+    call print_hex16
+    mov dl, ':'
+    mov ah, 2
+    int 0x21
+    mov ax, [dpmi_entry]
+    call print_hex16
+    mov dx, msg_crlf
+    mov ah, 9
+    int 0x21
+    
+    ; Check 32-bit support
+    test word [dpmi_flags], 1
+    jz .no_32bit
     
     ; Allocate private data if needed
     mov bx, [dpmi_para]
     test bx, bx
     jz .no_private
     
+    mov dx, msg_alloc
+    mov ah, 9
+    int 0x21
+    
+    ; Allocate memory for private data
+    mov bx, [dpmi_para]
     mov ah, 0x48
     int 0x21
     jc .alloc_fail
-    mov es, ax              ; ES = private data segment
+    mov [private_seg], ax
+    
+    ; Print allocated segment
+    push ax
+    mov dx, msg_got_seg
+    mov ah, 9
+    int 0x21
+    pop ax
+    push ax
+    call print_hex16
+    mov dx, msg_crlf
+    mov ah, 9
+    int 0x21
+    pop ax
+    
+    ; Set ES to private data segment
+    mov es, ax
+    jmp .have_private
     
 .no_private:
-    ; Enter protected mode
+    ; No private data needed - ES = CS
+    push cs
+    pop es
+    mov dx, msg_no_priv
+    mov ah, 9
+    int 0x21
+    
+.have_private:
+    ; Enter protected mode - save ES for later
+    mov [saved_es], es
+    
     mov dx, msg_enter_pm
     mov ah, 9
     int 0x21
     
-    ; ES should already be set to private data segment if needed
-    ; If no private data was needed, ES can be anything
+    ; Print ES value for debugging
+    mov dx, msg_es_val
+    mov ah, 9
+    int 0x21
+    mov ax, [saved_es]
+    call print_hex16
+    mov dx, msg_crlf
+    mov ah, 9
+    int 0x21
     
+    ; Restore ES for DPMI entry
+    mov es, [saved_es]
+    
+    ; Request 32-bit client (AX=1) - CWSDPMI only supports 32-bit
     mov ax, 1               ; 32-bit client
     call far [dpmi_entry]
     jc .pm_fail
@@ -82,7 +161,7 @@ start:
     int 0x21
     
     ; Open file for reading
-    mov ax, 0x3D00          ; Open for reading
+    mov ax, 0x3D00
     mov dx, runtime_file
     int 0x21
     jc .open_fail
@@ -92,19 +171,17 @@ start:
     mov ah, 9
     int 0x21
     
-    ; Get file size (seek to end)
+    ; Get file size
     mov bx, [file_handle]
-    mov ax, 0x4202          ; Seek to end
+    mov ax, 0x4202
     xor cx, cx
     xor dx, dx
     int 0x21
     jc .size_fail
     
-    ; DX:AX = file size
     mov [file_size], ax
     mov [file_size+2], dx
     
-    ; Seek back to start
     mov ax, 0x4200
     xor cx, cx
     xor dx, dx
@@ -114,7 +191,6 @@ start:
     mov ah, 9
     int 0x21
     
-    ; Print file size
     mov ax, [file_size]
     call print_dec16
     
@@ -122,12 +198,10 @@ start:
     mov ah, 9
     int 0x21
     
-    ; Close file
     mov bx, [file_handle]
     mov ah, 0x3E
     int 0x21
     
-    ; Success!
     mov dx, msg_success
     mov ah, 9
     int 0x21
@@ -166,7 +240,34 @@ start:
     mov ax, 0x4C01
     int 0x21
 
-; Print 16-bit decimal number in AX
+; Print 16-bit hex in AX
+print_hex16:
+    push ax
+    push cx
+    push dx
+    
+    mov cx, 4
+.hex_loop:
+    rol ax, 4
+    push ax
+    and al, 0x0F
+    add al, '0'
+    cmp al, '9'
+    jbe .hex_digit
+    add al, 7
+.hex_digit:
+    mov dl, al
+    mov ah, 2
+    int 0x21
+    pop ax
+    loop .hex_loop
+    
+    pop dx
+    pop cx
+    pop ax
+    ret
+
+; Print 16-bit decimal in AX
 print_dec16:
     push ax
     push bx
@@ -202,12 +303,19 @@ section .data
 
 msg_banner:     db "=== D32 Init Test ===", 13, 10, '$'
 msg_dpmi:       db "Detecting DPMI...", 13, 10, '$'
-msg_dpmi_ok:    db "  DPMI found (32-bit)", 13, 10, '$'
+msg_dpmi_ok:    db "  DPMI found", 13, 10, '$'
+msg_flags:      db "  Flags: ", '$'
+msg_para:       db "  Private paras: ", '$'
+msg_entry:      db "  Entry: ", '$'
+msg_crlf:       db 13, 10, '$'
+msg_alloc:      db "  Allocating private data...", 13, 10, '$'
+msg_got_seg:    db "  Got segment: ", '$'
+msg_no_priv:    db "  No private data needed", 13, 10, '$'
 msg_enter_pm:   db "Entering PM...", 13, 10, '$'
-msg_pm_ok:      db "  In 16-bit PM", 13, 10, '$'
+msg_es_val:     db "  ES=", '$'
+msg_pm_ok:      db "  In 16-bit PM!", 13, 10, '$'
 msg_open:       db "Opening RUNTIME.BIN...", 13, 10, '$'
 msg_open_ok:    db "  File opened", 13, 10, '$'
-msg_size:       db "Getting file size...", 13, 10, '$'
 msg_size_ok:    db "  Size: ", '$'
 msg_bytes:      db " bytes", 13, 10, '$'
 msg_success:    db "=== TEST PASSED ===", 13, 10, '$'
@@ -224,8 +332,7 @@ runtime_file:   db "RUNTIME.BIN", 0
 dpmi_flags:     dw 0
 dpmi_para:      dw 0
 dpmi_entry:     dd 0
-dpmi_private:   dw 0
+private_seg:    dw 0
+saved_es:       dw 0
 file_handle:    dw 0
 file_size:      dd 0
-
-end_of_program:
