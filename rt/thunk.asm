@@ -399,9 +399,234 @@ _int33h:
 ;     uint16_t ip, cs, sp, ss;
 ; } rm_regs_t;
 
+; ============================================================================
+; PM Callback Handler for Real Mode -> Protected Mode Calls
+;
+; This is the entry point when real mode code calls a DPMI callback
+; that was allocated for a D32 library function.
+;
+; On entry (set up by DPMI):
+;   DS:ESI = real mode SS:SP (caller's stack with arguments)
+;   ES:EDI = real mode call structure
+;   DPMI has already switched to PM
+;
+; We look up the target function from our callback table, marshal
+; arguments, call it, store return value, and return to RM.
+; ============================================================================
+
+MAX_CALLBACKS   equ 64
+
+;------------------------------------------------------------------------------
+; pm_callback_handler
+; Entry point for DPMI callbacks
+;------------------------------------------------------------------------------
+
+global _pm_callback_handler
+_pm_callback_handler:
+    ; Save all registers (we'll need them)
+    pushad
+    
+    ; ES:EDI = real mode call structure
+    ; DS:ESI = real mode stack
+    
+    ; Get callback index from EBX in the call structure
+    ; (The caller passes the index in BX before calling the callback)
+    movzx ebx, word [es:edi+RMC_EBX]
+    
+    ; Validate callback index
+    cmp ebx, MAX_CALLBACKS
+    jae .bad_index
+    
+    ; Look up function pointer and arg count from callback table
+    lea eax, [_d32_callbacks + ebx*8]
+    mov ecx, [eax]              ; func_ptr
+    mov edx, [eax+4]            ; arg_count
+    
+    ; Check if callback is valid
+    test ecx, ecx
+    jz .bad_index
+    
+    ; Save call structure address
+    push es
+    push edi
+    
+    ; Marshal arguments from RM stack (16-bit) to PM stack (32-bit)
+    ; Arguments on RM stack start after the far return address (4 bytes)
+    ; Arguments are in right-to-left order, which is what we need
+    
+    add esi, 4                  ; Skip far return address on RM stack
+    
+    ; Push args right-to-left (already in that order on RM stack)
+    ; We need to start from the last argument
+    mov eax, edx                ; arg_count
+    shl eax, 1                  ; *2 for 16-bit args
+    add esi, eax                ; Point past last arg
+    
+    ; Now push args in reverse (from last to first)
+    mov eax, edx                ; arg_count again
+    test eax, eax
+    jz .call_func
+    
+.push_args:
+    sub esi, 2
+    movzx ebx, word [esi]       ; Read 16-bit arg from RM stack
+    push ebx                    ; Push as 32-bit
+    dec eax
+    jnz .push_args
+    
+.call_func:
+    ; Save arg count for cleanup
+    push edx
+    
+    ; Call target function
+    call ecx
+    
+    ; Clean up pushed args
+    pop ecx                     ; arg_count
+    shl ecx, 2                  ; *4 for 32-bit pushes
+    add esp, ecx
+    
+    ; Restore call structure address
+    pop edi
+    pop es
+    
+    ; Store return value in call structure EAX field
+    mov [es:edi+RMC_EAX], eax
+    
+    ; Restore registers
+    popad
+    
+    ; Return to DPMI (which returns to real mode)
+    ; IRET or RETF depending on DPMI host
+    db 0xCB                     ; RETF
+    
+.bad_index:
+    ; Invalid callback - set EAX to -1 in call structure
+    mov dword [es:edi+RMC_EAX], 0xFFFFFFFF
+    popad
+    db 0xCB                     ; RETF
+
+;------------------------------------------------------------------------------
+; d32_register_callback
+; Register a PM function for RM callbacks
+;
+; int d32_register_callback(void *func, int arg_count)
+; Returns: callback index (0-63), or -1 on error
+;------------------------------------------------------------------------------
+
+global _d32_register_callback
+_d32_register_callback:
+    push ebp
+    mov ebp, esp
+    push ebx
+    push ecx
+    
+    ; Find free slot in callback table
+    xor ecx, ecx                ; Start at index 0
+    
+.find_slot:
+    cmp ecx, MAX_CALLBACKS
+    jae .no_slot
+    
+    lea eax, [_d32_callbacks + ecx*8]
+    cmp dword [eax], 0          ; Check if slot is free
+    je .found_slot
+    
+    inc ecx
+    jmp .find_slot
+
+.found_slot:
+    ; Store function pointer and arg count
+    mov eax, [ebp+8]            ; func
+    mov ebx, [ebp+12]           ; arg_count
+    lea edx, [_d32_callbacks + ecx*8]
+    mov [edx], eax              ; func_ptr
+    mov [edx+4], ebx            ; arg_count
+    
+    ; Increment callback count
+    inc dword [_callback_count]
+    
+    ; Return index
+    mov eax, ecx
+    jmp .done
+
+.no_slot:
+    mov eax, -1
+
+.done:
+    pop ecx
+    pop ebx
+    pop ebp
+    ret
+
+;------------------------------------------------------------------------------
+; d32_unregister_callback
+; Unregister a callback
+;
+; void d32_unregister_callback(int index)
+;------------------------------------------------------------------------------
+
+global _d32_unregister_callback
+_d32_unregister_callback:
+    push ebp
+    mov ebp, esp
+    
+    mov eax, [ebp+8]            ; index
+    cmp eax, MAX_CALLBACKS
+    jae .done
+    
+    ; Clear the slot
+    lea edx, [_d32_callbacks + eax*8]
+    mov dword [edx], 0
+    mov dword [edx+4], 0
+    
+    ; Decrement callback count
+    dec dword [_callback_count]
+
+.done:
+    pop ebp
+    ret
+
+;------------------------------------------------------------------------------
+; d32_get_callback_func
+; Get the function pointer for a callback index
+;
+; void* d32_get_callback_func(int index)
+;------------------------------------------------------------------------------
+
+global _d32_get_callback_func
+_d32_get_callback_func:
+    push ebp
+    mov ebp, esp
+    
+    mov eax, [ebp+8]            ; index
+    cmp eax, MAX_CALLBACKS
+    jae .invalid
+    
+    lea edx, [_d32_callbacks + eax*8]
+    mov eax, [edx]              ; Return func_ptr
+    jmp .done
+
+.invalid:
+    xor eax, eax
+
+.done:
+    pop ebp
+    ret
+
 section .data
 
 ; Exported size of register structure
 global _rm_regs_size
 _rm_regs_size: dd RMC_SIZE
+
+; Callback registration table
+; Each entry: [func_ptr (4 bytes), arg_count (4 bytes)]
+section .bss
+
+global _d32_callbacks
+_d32_callbacks: resq MAX_CALLBACKS  ; 64 entries * 8 bytes = 512 bytes
+
+global _callback_count
+_callback_count: resd 1
 

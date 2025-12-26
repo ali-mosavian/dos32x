@@ -63,6 +63,7 @@ static reloc_t relocs[MAX_RELOCS];
 static int num_relocs = 0;
 
 static const char *entry_symbol = "_main";  /* Default entry point */
+static bool is_library = false;             /* Library mode (no entry point) */
 
 /* ELF symbol table reference for relocation target lookup */
 static Elf32_Sym *elf_symtab = NULL;
@@ -590,20 +591,25 @@ static void generate_d32(const char *output_path) {
         }
     }
 
-    /* Find entry point */
-    int entry_idx = find_symbol_by_name(entry_symbol);
+    /* Find entry point (skip for library mode) */
     uint32_t entry_point = 0;
-
-    if (entry_idx >= 0) {
-        symbol_t *sym = &symbols[entry_idx];
-        if (sym->section == text_section) {
-            entry_point = sym->value;
-            printf("Entry point '%s' at offset 0x%x\n", entry_symbol, entry_point);
-        } else {
-            fprintf(stderr, "Warning: Entry symbol '%s' not in .text\n", entry_symbol);
-        }
+    
+    if (is_library) {
+        printf("Library mode: no entry point\n");
     } else {
-        fprintf(stderr, "Warning: Entry symbol '%s' not found\n", entry_symbol);
+        int entry_idx = find_symbol_by_name(entry_symbol);
+        
+        if (entry_idx >= 0) {
+            symbol_t *sym = &symbols[entry_idx];
+            if (sym->section == text_section) {
+                entry_point = sym->value;
+                printf("Entry point '%s' at offset 0x%x\n", entry_symbol, entry_point);
+            } else {
+                fprintf(stderr, "Warning: Entry symbol '%s' not in .text\n", entry_symbol);
+            }
+        } else {
+            fprintf(stderr, "Warning: Entry symbol '%s' not found\n", entry_symbol);
+        }
     }
 
     /* Generate relocations and collect imports */
@@ -774,10 +780,11 @@ static void generate_d32(const char *output_path) {
 
 static void usage(const char *prog) {
     fprintf(stderr, "D32 Packer - Converts ELF32 object files to D32 format\n\n");
-    fprintf(stderr, "Usage: %s input.o [-o output.d32] [-e entry_symbol]\n\n", prog);
+    fprintf(stderr, "Usage: %s input.o [-o output.d32] [-e entry_symbol] [-l]\n\n", prog);
     fprintf(stderr, "Options:\n");
     fprintf(stderr, "  -o FILE    Output file (default: input.d32)\n");
     fprintf(stderr, "  -e SYMBOL  Entry point symbol (default: _main)\n");
+    fprintf(stderr, "  -l         Library mode (no entry point required)\n");
     exit(1);
 }
 
@@ -793,6 +800,8 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "-e") == 0) {
             if (++i >= argc) usage(argv[0]);
             entry_symbol = argv[i];
+        } else if (strcmp(argv[i], "-l") == 0) {
+            is_library = true;
         } else if (argv[i][0] == '-') {
             usage(argv[0]);
         } else {

@@ -124,7 +124,7 @@ $(BUILD_DIR)/RUNTIME.D32: $(BUILD_DIR)/runtime_linked.o $(BUILD_DIR)/d32pack
 # Examples
 # ============================================================================
 
-examples: $(BUILD_DIR)/simple.d32 $(BUILD_DIR)/hello.d32
+examples: $(BUILD_DIR)/simple.d32 $(BUILD_DIR)/hello.d32 $(BUILD_DIR)/mathlib.d32 $(BUILD_DIR)/caller.com $(BUILD_DIR)/testint.com $(BUILD_DIR)/loadtest.com
 
 # Compile simple example (no libc dependencies)
 $(BUILD_DIR)/simple.o: $(EXAMPLES_DIR)/simple.c | $(BUILD_DIR)
@@ -143,6 +143,30 @@ $(BUILD_DIR)/hello.d32: $(BUILD_DIR)/hello.o $(BUILD_DIR)/d32pack
 	$(BUILD_DIR)/d32pack $< -o $@ -e _main
 
 # ============================================================================
+# Bridge Examples (TSR mode demonstration)
+# ============================================================================
+
+# Compile mathlib library (no _main entry point)
+$(BUILD_DIR)/mathlib.o: $(EXAMPLES_DIR)/mathlib.c | $(BUILD_DIR)
+	$(CROSS_CC) $(CROSS_CFLAGS) -c -o $@ $<
+
+# Convert to D32 library format (no entry point)
+$(BUILD_DIR)/mathlib.d32: $(BUILD_DIR)/mathlib.o $(BUILD_DIR)/d32pack
+	$(BUILD_DIR)/d32pack $< -o $@ -l
+
+# Real mode caller that uses the D32 bridge
+$(BUILD_DIR)/caller.com: $(EXAMPLES_DIR)/caller.asm | $(BUILD_DIR)
+	$(NASM) -f bin -o $@ $<
+
+# INT D3h ping test
+$(BUILD_DIR)/testint.com: $(EXAMPLES_DIR)/testint.asm | $(BUILD_DIR)
+	$(NASM) -f bin -o $@ $<
+
+# Library load test
+$(BUILD_DIR)/loadtest.com: $(EXAMPLES_DIR)/loadtest.asm | $(BUILD_DIR)
+	$(NASM) -f bin -o $@ $<
+
+# ============================================================================
 # Clean
 # ============================================================================
 
@@ -158,16 +182,24 @@ help:
 	@echo "D32 Build System"
 	@echo ""
 	@echo "Targets:"
-	@echo "  all       - Build everything"
-	@echo "  tools     - Build d32pack tool"
-	@echo "  runtime   - Build d32load.com and RUNTIME.D32"
-	@echo "  examples  - Build example D32 programs"
-	@echo "  clean     - Remove build files"
+	@echo "  all          - Build everything"
+	@echo "  tools        - Build d32pack tool"
+	@echo "  runtime      - Build d32load.com and RUNTIME.D32"
+	@echo "  examples     - Build example D32 programs"
+	@echo "  clean        - Remove build files"
+	@echo ""
+	@echo "Testing:"
+	@echo "  test         - Run hello.d32 in DOSBox"
+	@echo "  test-tsr     - Test TSR installation (d32load without args)"
+	@echo "  test-bridge  - Test D32 bridge with caller.com"
+	@echo "  *-visible    - Add -visible suffix to run with DOSBox window"
 	@echo ""
 	@echo "Files produced:"
 	@echo "  build/d32load.com  - DOS loader (uses conventional memory)"
 	@echo "  build/RUNTIME.D32  - C runtime (loaded into extended memory)"
 	@echo "  build/hello.d32    - Example program"
+	@echo "  build/mathlib.d32  - Example library (no entry point)"
+	@echo "  build/caller.com   - Bridge demo (calls mathlib functions)"
 
 # Video buffer dump tool for debugging
 $(BUILD_DIR)/vdump.com: dosbox/vdump.asm | $(BUILD_DIR)
@@ -177,9 +209,23 @@ $(BUILD_DIR)/vdump.com: dosbox/vdump.asm | $(BUILD_DIR)
 # DOSBox Testing
 # ============================================================================
 
-.PHONY: test test-visible
+.PHONY: test test-visible test-tsr test-tsr-visible test-bridge test-bridge-visible
 test: all $(BUILD_DIR)/vdump.com
 	python3 dosbox/test.py hello.d32
 
 test-visible: all $(BUILD_DIR)/vdump.com
 	python3 dosbox/test.py --visible hello.d32
+
+# TSR mode testing
+test-tsr: all $(BUILD_DIR)/vdump.com
+	python3 dosbox/test.py --tsr
+
+test-tsr-visible: all $(BUILD_DIR)/vdump.com
+	python3 dosbox/test.py --tsr --visible
+
+# Bridge testing (TSR + caller.com + mathlib.d32)
+test-bridge: all $(BUILD_DIR)/vdump.com
+	python3 dosbox/test.py --bridge
+
+test-bridge-visible: all $(BUILD_DIR)/vdump.com
+	python3 dosbox/test.py --bridge --visible

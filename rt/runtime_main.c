@@ -45,7 +45,7 @@ extern int printf(const char *fmt, ...);
 extern int puts(const char *s);
 
 /* ========================================================================== */
-/* D32 Loader State */
+/* D32 Loader State (for program mode)                                        */
 /* ========================================================================== */
 
 static struct {
@@ -56,6 +56,29 @@ static struct {
     uint32_t entry_point;       /* Entry point address */
     uint32_t loaded;            /* Non-zero if loaded */
 } d32;
+
+/* ========================================================================== */
+/* Library Manager State (for TSR/bridge mode)                                */
+/* ========================================================================== */
+
+#define MAX_LIBRARIES 16
+
+/* Per-library state */
+typedef struct {
+    uint32_t loaded;            /* Non-zero if slot is used */
+    uint32_t file_base;         /* Address of loaded D32 file */
+    uint32_t code_base;         /* Runtime address of code */
+    uint32_t data_base;         /* Runtime address of data */
+    uint32_t bss_base;          /* Runtime address of BSS */
+    uint16_t export_count;      /* Number of exports */
+    uint32_t export_offset;     /* Offset to export table (from file_base) */
+} d32_library_t;
+
+/* Global library table */
+static d32_library_t libraries[MAX_LIBRARIES];
+
+/* TSR mode flag */
+static int tsr_mode_active = 0;
 
 /* ========================================================================== */
 /* Helper Functions */
@@ -364,14 +387,307 @@ static int d32_resolve_imports(void) {
 }
 
 /* ========================================================================== */
+/* Library Manager Functions (for TSR/bridge mode)
+ * ========================================================================== */
+
+/*
+ * d32_load_library - Load a D32 library (without calling _main)
+ * 
+ * @param filename  Path to D32 file
+ * @return          Handle (1-based) on success, 0 on error
+ */
+uint32_t d32_load_library(const char *filename) {
+    /* Find free slot */
+    int slot = -1;
+    for (int i = 0; i < MAX_LIBRARIES; i++) {
+        if (!libraries[i].loaded) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        dos_puts("Error: No free library slots\r\n");
+        return 0;
+    }
+    
+    d32_library_t *lib = &libraries[slot];
+    
+    dos_puts("Loading library: ");
+    dos_puts(filename);
+    dos_puts("\r\n");
+    
+    /* Open file */
+    int handle = dos_open(filename, 0);
+    if (handle < 0) {
+        dos_puts("Error: Cannot open file\r\n");
+        return 0;
+    }
+    
+    /* Get file size */
+    int size = dos_seek(handle, 0, 2);
+    if (size < 0) {
+        dos_close(handle);
+        return 0;
+    }
+    dos_seek(handle, 0, 0);
+    
+    /* Allocate memory for file */
+    void *file_buf = malloc(size);
+    if (!file_buf) {
+        dos_close(handle);
+        dos_puts("Error: Out of memory\r\n");
+        return 0;
+    }
+    
+    /* Read file */
+    int bytes_read = dos_read(handle, file_buf, size);
+    dos_close(handle);
+    
+    if (bytes_read != size) {
+        free(file_buf);
+        return 0;
+    }
+    
+    lib->file_base = (uint32_t)file_buf;
+    
+    /* Validate header */
+    d32_header_t *hdr = (d32_header_t *)lib->file_base;
+    if (hdr->magic != D32_MAGIC || hdr->version != D32_VERSION) {
+        free(file_buf);
+        dos_puts("Error: Invalid D32 file\r\n");
+        return 0;
+    }
+    
+    /* Calculate section sizes */
+    uint32_t code_alloc = (hdr->code_size + 15) & ~15;
+    uint32_t data_alloc = (hdr->data_size + 15) & ~15;
+    uint32_t bss_alloc = (hdr->bss_size + 15) & ~15;
+    uint32_t total = code_alloc + data_alloc + bss_alloc;
+    
+    /* Allocate section memory */
+    void *mem = malloc(total);
+    if (!mem) {
+        free(file_buf);
+        dos_puts("Error: Out of memory\r\n");
+        return 0;
+    }
+    
+    /* Set up section addresses */
+    lib->code_base = (uint32_t)mem;
+    lib->data_base = lib->code_base + code_alloc;
+    lib->bss_base = lib->data_base + data_alloc;
+    
+    /* Copy sections */
+    if (hdr->code_size > 0) {
+        memcpy((void *)lib->code_base,
+               (void *)(lib->file_base + hdr->code_offset),
+               hdr->code_size);
+    }
+    if (hdr->data_size > 0) {
+        memcpy((void *)lib->data_base,
+               (void *)(lib->file_base + hdr->data_offset),
+               hdr->data_size);
+    }
+    if (hdr->bss_size > 0) {
+        memset((void *)lib->bss_base, 0, hdr->bss_size);
+    }
+    
+    /* Apply relocations */
+    d32_reloc_t *relocs = (d32_reloc_t *)(lib->file_base + hdr->reloc_offset);
+    for (uint16_t i = 0; i < hdr->reloc_count; i++) {
+        d32_reloc_t *r = &relocs[i];
+        if (r->type != D32_R_ABS32) continue;
+        
+        uint32_t *patch;
+        if (r->section == D32_SECTION_CODE) {
+            patch = (uint32_t *)(lib->code_base + r->offset);
+        } else if (r->section == D32_SECTION_DATA) {
+            patch = (uint32_t *)(lib->data_base + r->offset);
+        } else {
+            continue;
+        }
+        
+        uint32_t base;
+        if (r->target == D32_SECTION_CODE) {
+            base = lib->code_base;
+        } else if (r->target == D32_SECTION_DATA) {
+            base = lib->data_base;
+        } else {
+            base = lib->bss_base;
+        }
+        
+        *patch += base;
+    }
+    
+    /* Resolve imports from runtime */
+    if (hdr->import_count > 0) {
+        uint8_t *import_ptr = (uint8_t *)(lib->file_base + hdr->import_offset);
+        
+        for (uint16_t i = 0; i < hdr->import_count; i++) {
+            uint32_t namelen = *(uint32_t *)import_ptr;
+            import_ptr += 4;
+            const char *name = (const char *)import_ptr;
+            import_ptr += namelen;
+            
+            uint16_t nrelocs = *(uint16_t *)import_ptr;
+            import_ptr += 2;
+            
+            uint32_t target_addr = find_runtime_export(name);
+            if (target_addr == 0) {
+                import_ptr += nrelocs * 4;
+                continue;
+            }
+            
+            for (uint16_t j = 0; j < nrelocs; j++) {
+                uint32_t offset = *(uint32_t *)import_ptr;
+                import_ptr += 4;
+                
+                uint32_t *patch = (uint32_t *)(lib->code_base + offset);
+                uint32_t patch_addr = lib->code_base + offset;
+                int32_t rel_offset = (int32_t)(target_addr - (patch_addr + 4));
+                *patch = (uint32_t)rel_offset;
+            }
+        }
+    }
+    
+    /* Save export info */
+    lib->export_count = hdr->export_count;
+    lib->export_offset = hdr->export_offset;
+    lib->loaded = 1;
+    
+    dos_puts("  Loaded at ");
+    print_hex(lib->code_base);
+    dos_puts(", ");
+    print_dec(lib->export_count);
+    dos_puts(" exports\r\n");
+    
+    return slot + 1;  /* Return 1-based handle */
+}
+
+/*
+ * d32_unload_library - Unload a D32 library
+ *
+ * @param handle  Library handle (1-based)
+ * @return        0 on success, -1 on error
+ */
+int d32_unload_library(uint32_t handle) {
+    if (handle == 0 || handle > MAX_LIBRARIES) {
+        return -1;
+    }
+    
+    d32_library_t *lib = &libraries[handle - 1];
+    if (!lib->loaded) {
+        return -1;
+    }
+    
+    /* Free allocated memory */
+    if (lib->code_base) {
+        free((void *)lib->code_base);
+    }
+    if (lib->file_base) {
+        free((void *)lib->file_base);
+    }
+    
+    /* Clear slot */
+    memset(lib, 0, sizeof(*lib));
+    
+    dos_puts("Library unloaded\r\n");
+    return 0;
+}
+
+/*
+ * d32_get_export - Get address of an exported function
+ *
+ * @param handle  Library handle (1-based)
+ * @param name    Export name
+ * @return        Function address, or 0 if not found
+ */
+uint32_t d32_get_export(uint32_t handle, const char *name) {
+    if (handle == 0 || handle > MAX_LIBRARIES) {
+        return 0;
+    }
+    
+    d32_library_t *lib = &libraries[handle - 1];
+    if (!lib->loaded) {
+        return 0;
+    }
+    
+    if (lib->export_count == 0) {
+        return 0;
+    }
+    
+    /* Parse export table */
+    uint8_t *export_ptr = (uint8_t *)(lib->file_base + lib->export_offset);
+    
+    for (uint16_t i = 0; i < lib->export_count; i++) {
+        d32_export_t *exp = (d32_export_t *)export_ptr;
+        const char *exp_name = (const char *)(export_ptr + 8);
+        
+        if (strcmp(name, exp_name) == 0) {
+            /* Found it - return code_base + offset */
+            return lib->code_base + exp->offset;
+        }
+        
+        /* Move to next export */
+        export_ptr += 8 + exp->namelen;
+    }
+    
+    return 0;
+}
+
+/* External: allocate DOS memory */
+extern int _dos_alloc(uint32_t paragraphs);
+
+/*
+ * d32_init_tsr - Initialize runtime for TSR mode
+ *
+ * Called when entering TSR mode (no program to run).
+ * Sets up heap and library table for later API calls.
+ *
+ * @param heap_base  Base address of heap memory
+ * @param heap_size  Size of heap in bytes
+ */
+void d32_init_tsr(uint32_t heap_base, uint32_t heap_size) {
+    dos_puts("d32_init_tsr called\r\n");
+    
+    /* Initialize memory allocator */
+    dos_puts("  Initializing heap...\r\n");
+    malloc_init((void *)heap_base, heap_size);
+    
+    /* Allocate DOS transfer buffer */
+    dos_puts("  Allocating DOS xfer buffer...\r\n");
+    int xfer_result = _dos_alloc(256);
+    if (xfer_result != -1) {
+        uint16_t segment = xfer_result & 0xFFFF;
+        uint32_t linear = (uint32_t)segment << 4;
+        dos_init_xfer(linear, segment);
+        dos_puts("  Xfer buffer OK\r\n");
+    } else {
+        dos_puts("  Xfer buffer alloc failed\r\n");
+    }
+    
+    /* Clear library table */
+    dos_puts("  Clearing library table...\r\n");
+    memset(libraries, 0, sizeof(libraries));
+    
+    /* Mark TSR mode active */
+    tsr_mode_active = 1;
+    
+    dos_puts("D32 Runtime v1.0 (TSR mode)\r\n");
+    dos_puts("Heap: ");
+    print_hex(heap_base);
+    dos_puts(" (");
+    print_dec(heap_size / 1024);
+    dos_puts(" KB)\r\n");
+    dos_puts("TSR mode active.\r\n");
+}
+
+/* ========================================================================== */
 /* Runtime Entry Point
  * 
  * Called by rmstub.asm after loading RUNTIME.D32:
  *   _runtime_main(heap_base, heap_size, cmdline)
  * ========================================================================== */
-
-/* External: allocate DOS memory */
-extern int _dos_alloc(uint32_t paragraphs);
 
 void _runtime_main(uint32_t heap_base, uint32_t heap_size, const char *cmdline) {
     /* Initialize memory allocator */

@@ -82,6 +82,38 @@ int rm_alloc_callback(void *pm_proc, rm_regs_t *regs,
 int rm_free_callback(uint16_t seg, uint16_t off);
 
 /*
+ * PM Callback Handler
+ *
+ * This is called by DPMI when real mode code calls a registered callback.
+ * It looks up the target function, marshals arguments, calls it, and returns.
+ */
+extern void pm_callback_handler(void);
+
+/*
+ * Register a PM function for RM callbacks.
+ *
+ * @param func       Protected mode function pointer
+ * @param arg_count  Number of 16-bit arguments the function expects
+ * @return           Callback index (0-63), or -1 on error
+ */
+int d32_register_callback(void *func, int arg_count);
+
+/*
+ * Unregister a callback.
+ *
+ * @param index  Callback index to unregister
+ */
+void d32_unregister_callback(int index);
+
+/*
+ * Get the function pointer for a callback index.
+ *
+ * @param index  Callback index
+ * @return       Function pointer, or NULL if invalid
+ */
+void *d32_get_callback_func(int index);
+
+/*
  * Common interrupt wrappers.
  * These call rm_int with the appropriate interrupt number.
  */

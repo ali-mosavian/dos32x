@@ -4,8 +4,11 @@
 ; initializes DPMI, switches to protected mode, then the PM runtime
 ; loads the D32 file using extended memory.
 ;
+; Two modes of operation:
+; 1. Program mode: d32load.com <file.d32> - loads and runs a D32 program
+; 2. TSR mode:     d32load.com           - installs INT D3h API, stays resident
+;
 ; Build: nasm -f bin rmstub.asm -o d32load.com
-; Usage: d32load.com <filename.d32>
 ;
 ; Requires a DPMI host (e.g., CWSDPMI.EXE) to be present.
 
@@ -20,6 +23,8 @@
 
 STACK_SIZE      equ 0x1000      ; 4KB stack for PM
 HEAP_SIZE       equ 0x100000    ; 1MB heap
+D32_INT         equ 0xD3        ; Our API interrupt number
+MAX_LIBRARIES   equ 16          ; Maximum loaded libraries
 
 ; ============================================================================
 ; Entry Point
@@ -36,8 +41,9 @@ start:
 
     ; Parse command line to get filename
     call parse_cmdline
-    jc .no_file
+    jc .tsr_mode            ; No filename = TSR mode
 
+    ; ========== PROGRAM MODE ==========
     ; Print startup message
     mov si, msg_starting
     call print_string
@@ -46,17 +52,54 @@ start:
     call check_dpmi
     jc .no_dpmi
 
-    ; Enter protected mode and run
+    ; Enter protected mode and run program
     call enter_protected_mode
     jc .pm_error
 
-    ; Should not return here normally
+    ; Should not return here normally (runtime calls dos_exit)
     jmp exit_success
 
-.no_file:
-    mov si, msg_usage
+.tsr_mode:
+    ; ========== TSR MODE ==========
+    ; Simple approach: Install real-mode TSR directly
+    ; The INT D3h handler will run in real mode
+    ; On API calls, it will enter PM as needed
+    
+    ; Check if already installed
+    call check_tsr_installed
+    jc .already_installed
+    
+    ; Print TSR startup message
+    mov si, msg_tsr_starting
     call print_string
-    jmp exit_error
+
+    ; Check for DPMI host (save for later use)
+    call check_dpmi
+    jc .no_dpmi
+
+    ; Install real-mode INT D3h handler directly
+    call install_rm_int_handler
+
+    ; Print success message
+    mov si, msg_tsr_installed
+    call print_string
+
+    ; Mark that 32-bit runtime needs initialization on first call
+    mov byte [tsr_32bit_ready], 0
+
+    ; Terminate and Stay Resident
+    mov dx, tsr_end
+    add dx, 0x100           ; Add PSP size
+    add dx, 15              ; Round up
+    shr dx, 4               ; Convert to paragraphs
+    
+    mov ax, 0x3100          ; TSR with exit code 0
+    int 0x21
+
+.already_installed:
+    mov si, msg_already_installed
+    call print_string
+    jmp exit_success
 
 .no_dpmi:
     mov si, msg_no_dpmi
@@ -163,6 +206,667 @@ check_dpmi:
     ret
 
 .not_found:
+    stc
+    ret
+
+; ============================================================================
+; Check if TSR Already Installed
+; Looks for our signature at the INT D3h handler
+; Returns: CF=0 not installed, CF=1 already installed
+; ============================================================================
+
+check_tsr_installed:
+    push es
+    push bx
+    
+    ; Get current INT D3h vector
+    mov ax, 0x35D3              ; Get interrupt vector D3h
+    int 0x21
+    ; ES:BX = current handler address
+    
+    ; Check for our signature 4 bytes before the handler
+    ; (We place signature just before int_d3_handler)
+    sub bx, 4
+    cmp word [es:bx], 'D3'      ; First 2 bytes of signature
+    jne .not_installed
+    cmp word [es:bx+2], '2!'    ; Last 2 bytes
+    jne .not_installed
+    
+    ; Already installed
+    pop bx
+    pop es
+    stc
+    ret
+
+.not_installed:
+    pop bx
+    pop es
+    clc
+    ret
+
+; ============================================================================
+; Install INT D3h Handler
+; Saves old vector and installs our handler
+; ============================================================================
+
+install_int_handler:
+    ; For 16-bit PM - install PM handler
+    push es
+    
+    ; Get current INT D3h vector
+    mov ax, 0x35D3
+    int 0x21
+    mov [old_int_d3], bx
+    mov [old_int_d3+2], es
+    
+    ; Set new INT D3h vector to our handler
+    push ds
+    push cs
+    pop ds
+    mov dx, int_d3_handler
+    mov ax, 0x25D3
+    int 0x21
+    pop ds
+    
+    pop es
+    ret
+
+; Real mode version of INT handler install
+install_rm_int_handler:
+    push es
+    
+    ; Get current INT D3h vector
+    mov ax, 0x35D3
+    int 0x21
+    mov [old_int_d3], bx
+    mov [old_int_d3+2], es
+    
+    ; Set new INT D3h vector to our real-mode handler
+    push ds
+    push cs
+    pop ds
+    mov dx, int_d3_rm_handler
+    mov ax, 0x25D3
+    int 0x21
+    pop ds
+    
+    pop es
+    ret
+
+; ============================================================================
+; Uninstall INT D3h Handler
+; Restores original vector
+; ============================================================================
+
+uninstall_int_handler:
+    push ds
+    
+    ; Restore original INT D3h vector
+    lds dx, [old_int_d3]
+    mov ax, 0x25D3
+    int 0x21
+    
+    pop ds
+    ret
+
+; ============================================================================
+; Real Mode INT D3h Handler
+; 
+; This handler runs in real mode. For functions that need 32-bit PM,
+; it will switch to PM on demand.
+;
+; AH = Function number:
+;   FEh - Ping:             -> AX = 0xD332 (signature)
+;   FFh - Uninstall:        -> AX = 0 success
+;   Others require 32-bit runtime (not implemented in RM yet)
+; ============================================================================
+
+; Signature placed just before handler so caller can verify TSR presence
+tsr_rm_signature: db 'D32!'
+
+int_d3_rm_handler:
+    ; Real mode interrupt handler
+    ; Save caller's state
+    push bp
+    mov bp, sp
+    push bx
+    push cx
+    push dx
+    push si
+    push di
+    push ds
+    push es
+    
+    ; Set DS to our segment
+    push cs
+    pop ds
+    
+    ; Check function number
+    cmp ah, 0x00
+    je .rm_load
+    cmp ah, 0x01
+    je .rm_unload
+    cmp ah, 0x02
+    je .rm_getproc
+    cmp ah, 0xFE
+    je .rm_ping
+    cmp ah, 0xFF
+    je .rm_uninstall
+    
+    ; Unknown function - return error
+    mov ax, 0xFFFF
+    jmp .rm_done
+
+.rm_ping:
+    ; Return D32 signature to confirm TSR is alive
+    mov ax, 0xD332
+    jmp .rm_done
+
+.rm_uninstall:
+    ; Uninstall TSR - restore old INT vector
+    push ds
+    lds dx, [cs:old_int_d3]
+    mov ax, 0x25D3
+    int 0x21
+    pop ds
+    xor ax, ax
+    jmp .rm_done
+
+.rm_load:
+    ; Load library: DS:DX = filename from caller
+    ; Get caller's DS:DX from stack
+    ; Stack: [bp-14]=ES, [bp-12]=DS, [bp-10]=DI, [bp-8]=SI, [bp-6]=DX, [bp-4]=CX, [bp-2]=BX, [bp]=old_bp, [bp+2]=IP, [bp+4]=CS, [bp+6]=FLAGS
+    mov ax, [bp-12]             ; Caller's DS
+    mov [rm_api_ds], ax
+    mov ax, [bp-6]              ; DX (offset of filename)
+    mov [rm_api_dx], ax
+    
+    ; Enter PM and call library load
+    call rm_enter_pm_and_load
+    ; AX = handle or 0 on error
+    jmp .rm_done
+
+.rm_unload:
+    ; Unload library: BX = handle
+    mov ax, [bp-2]              ; BX = handle
+    mov [rm_api_bx], ax
+    
+    call rm_enter_pm_and_unload
+    jmp .rm_done
+
+.rm_getproc:
+    ; Get export address: BX = handle, DS:DX = name
+    mov ax, [bp-2]              ; BX = handle
+    mov [rm_api_bx], ax
+    mov ax, [bp-12]             ; Caller's DS
+    mov [rm_api_ds], ax
+    mov ax, [bp-6]              ; DX = name offset
+    mov [rm_api_dx], ax
+    
+    call rm_enter_pm_and_getproc
+    ; DX:AX = address
+    jmp .rm_done
+
+.rm_done:
+    ; Restore and return
+    ; Result is in AX (and possibly DX)
+    pop es
+    pop ds
+    pop di
+    pop si
+    add sp, 2                   ; Skip saved DX (we're returning in AX/DX)
+    pop cx
+    pop bx
+    pop bp
+    iret
+
+; Variables for API calls
+rm_api_ds:   dw 0
+rm_api_dx:   dw 0
+rm_api_bx:   dw 0
+
+; ============================================================================
+; Real Mode API Helpers
+; For now, library operations return "not implemented" error
+; Full PM switching will be implemented later
+; ============================================================================
+
+rm_enter_pm_and_load:
+rm_enter_pm_and_unload:
+rm_enter_pm_and_getproc:
+    ; Not implemented yet - return error
+    mov ax, 0xFFFF
+    xor dx, dx
+    ret
+
+; ============================================================================
+; INT D3h Handler - D32 Bridge API (16-bit PM version)
+;
+; AH = Function number:
+;   00h - Load library:     DS:DX = filename -> AX = handle (0=error)
+;   01h - Unload library:   BX = handle -> AX = 0 success
+;   02h - Get proc address: BX = handle, DS:DX = name -> DX:AX = callback
+;   03h - Direct call:      BX = handle, DS:DX = name, ES:DI = args -> EAX
+;   FFh - Uninstall TSR:    -> AX = 0 success
+; ============================================================================
+
+tsr_signature: db 'D32!'        ; Signature for detection (must be just before handler)
+
+int_d3_handler:
+    ; Save registers we'll modify
+    push bp
+    mov bp, sp
+    push bx
+    push cx
+    push si
+    push di
+    push ds
+    push es
+    
+    ; Save DS in CS (we're in 16-bit PM, CS points to our segment)
+    push cs
+    pop ds
+    
+    ; Dispatch based on AH
+    cmp ah, 0x00
+    je .api_load
+    cmp ah, 0x01
+    je .api_unload
+    cmp ah, 0x02
+    je .api_getproc
+    cmp ah, 0x03
+    je .api_call
+    cmp ah, 0xFE
+    je .api_ping
+    cmp ah, 0xFF
+    je .api_uninstall
+    
+    ; Unknown function - return error
+    mov ax, 0xFFFF
+    jmp .done
+
+.api_ping:
+    ; Ping - return signature to confirm TSR is alive
+    mov ax, 0xD332              ; Return D32 signature
+    jmp .done
+
+.api_load:
+    ; DS:DX = filename (caller's DS:DX)
+    ; We need to convert to linear address
+    ; The caller's DS is on the stack
+    mov ax, [bp-14]             ; Get caller's DS from stack
+    movzx eax, ax               ; Zero-extend
+    shl eax, 4                  ; Convert segment to linear (seg * 16)
+    movzx edx, word [bp-6]      ; Get DX (offset) from stack
+    add eax, edx                ; Linear address = seg*16 + offset
+    mov [int_d3_arg1], eax      ; Filename linear address
+    mov dword [int_d3_arg2], 0
+    mov eax, [pm_d32_load_library]
+    mov [int_d3_func], eax
+    call switch_to_pm_and_call
+    ; AX = handle from PM function
+    jmp .done
+
+.api_unload:
+    ; BX = handle
+    movzx eax, word [bp-4]      ; Get BX from stack
+    mov [int_d3_arg1], eax
+    mov dword [int_d3_arg2], 0
+    mov eax, [pm_d32_unload_library]
+    mov [int_d3_func], eax
+    call switch_to_pm_and_call
+    ; AX = result
+    jmp .done
+
+.api_getproc:
+    ; BX = handle, DS:DX = name
+    movzx eax, word [bp-4]      ; BX = handle
+    mov [int_d3_arg1], eax
+    ; Convert DS:DX to linear for name
+    mov ax, [bp-14]             ; Caller's DS
+    movzx eax, ax
+    shl eax, 4
+    movzx edx, word [bp-6]      ; DX = offset
+    add eax, edx
+    mov [int_d3_arg2], eax
+    mov eax, [pm_d32_get_export]
+    mov [int_d3_func], eax
+    call switch_to_pm_and_call
+    ; DX:AX = export address
+    jmp .done
+
+.api_call:
+    ; Direct call not implemented yet - requires callback mechanism
+    mov ax, 0xFFFF
+    jmp .done
+
+.api_uninstall:
+    ; Uninstall TSR
+    call uninstall_int_handler
+    xor ax, ax                  ; Success
+    jmp .done
+
+.done:
+    ; Result is in AX (and DX for 32-bit values)
+    ; Need to store in stack frame before restoring registers
+    mov [bp-6], dx              ; Store DX result
+    ; (AX is returned directly)
+    
+    pop es
+    pop ds
+    pop di
+    pop si
+    pop cx
+    pop bx
+    pop bp
+    iret
+
+; ============================================================================
+; Switch to PM and Call API Function
+; 
+; Called from INT D3h handler (16-bit PM mode)
+; Switches to 32-bit PM, calls the appropriate API function, returns result
+;
+; On entry (from handler after dispatch):
+;   [int_d3_func] = function to call
+;   [int_d3_arg1] = first argument (e.g., handle)
+;   [int_d3_arg2] = second argument (e.g., linear address of string)
+;
+; Returns: result in EAX (truncated to AX/DX:AX for 16-bit caller)
+; ============================================================================
+
+switch_to_pm_and_call:
+    ; Check if TSR is initialized
+    cmp dword [tsr_initialized], 0
+    je .not_ready
+    
+    ; Save 16-bit stack pointer
+    mov [saved_sp], sp
+    mov [saved_ss], ss
+    
+    ; Switch to 32-bit segments
+    mov ax, [pm_data_sel]
+    mov ds, ax
+    mov es, ax
+    
+    ; Set up 32-bit stack (use existing heap stack)
+    mov ss, ax
+    mov eax, [ext_mem_addr]
+    add eax, [heap_size]
+    sub eax, 0x100              ; Leave some room at top
+    mov esp, eax
+    
+    ; Push arguments for the function
+    push dword [int_d3_arg2]
+    push dword [int_d3_arg1]
+    
+    ; Far call to 32-bit wrapper
+    push dword [pm_code_sel]
+    push dword call_pm_api_32
+    db 0x66                     ; Operand size prefix
+    retf
+
+.not_ready:
+    xor ax, ax                  ; Return 0 = error
+    xor dx, dx
+    ret
+
+; 16-bit return point for API calls (called from call_pm_api_32)
+api_call_return_16:
+    ; Restore 16-bit stack
+    mov ss, [saved_ss]
+    mov sp, [saved_sp]
+    
+    ; AX and DX contain result from call_pm_api_32
+    ret
+
+; ============================================================================
+; Enter Protected Mode for TSR
+; Similar to enter_protected_mode but doesn't run a program
+; Just initializes the runtime for library management
+; ============================================================================
+
+enter_protected_mode_tsr:
+    mov si, msg_entering_pm
+    call print_string
+
+    ; Allocate memory for DPMI private data if needed
+    mov bx, [dpmi_para]
+    or bx, bx
+    jz .no_private_needed
+
+    mov si, msg_alloc_private
+    call print_string
+
+    mov ah, 0x48                ; Allocate memory
+    int 0x21
+    jc .alloc_fail
+    mov es, ax                  ; ES = segment of allocated block
+
+    mov si, msg_private_ok
+    call print_string
+
+.no_private_needed:
+    ; Switch to protected mode
+    mov si, msg_mode_switch
+    call print_string
+
+    mov ax, 0x0001              ; 32-bit app flag
+    call far [dpmi_entry]
+    jc .switch_fail
+
+    mov si, msg_in_pm
+    call print_string_pm
+
+    ; Save the selector for our real mode segment
+    mov [rm_cs_sel], cs
+    mov [rm_ds_sel], ds
+
+    ; Allocate LDT descriptors for 32-bit segments
+    mov ax, 0x0000              ; Allocate LDT descriptors
+    mov cx, 2                   ; Need 2 (code + data)
+    int 0x31
+    jc .desc_fail
+    mov [pm_code_sel], ax
+    add ax, 8
+    mov [pm_data_sel], ax
+
+    mov si, msg_desc_ok
+    call print_string_pm
+
+    ; Set up 32-bit data segment (flat 4GB from base 0)
+    mov ax, 0x0007              ; Set segment base
+    mov bx, [pm_data_sel]
+    xor cx, cx                  ; Base = 0
+    xor dx, dx
+    int 0x31
+    jc .setup_fail_data_base
+
+    mov ax, 0x0008              ; Set segment limit
+    mov bx, [pm_data_sel]
+    mov cx, 0x000F              ; 4GB limit (with granularity)
+    mov dx, 0xFFFF
+    int 0x31
+    jc .setup_fail_data_limit
+
+    mov ax, 0x0009              ; Set access rights
+    mov bx, [pm_data_sel]
+    mov cx, 0xC0F3              ; 32-bit, big, data, writable, present, DPL=3
+    int 0x31
+    jc .setup_fail_data_access
+
+    mov si, msg_data_ok
+    call print_string_pm
+
+    ; Set up 32-bit code segment (flat 4GB from base 0)
+    mov ax, 0x0007              ; Set segment base
+    mov bx, [pm_code_sel]
+    xor cx, cx                  ; Base = 0
+    xor dx, dx
+    int 0x31
+    jc .setup_fail_code_base
+
+    mov ax, 0x0008              ; Set segment limit
+    mov bx, [pm_code_sel]
+    mov cx, 0x000F              ; 4GB limit
+    mov dx, 0xFFFF
+    int 0x31
+    jc .setup_fail_code_limit
+
+    mov ax, 0x0009              ; Set access rights
+    mov bx, [pm_code_sel]
+    mov cx, 0xC0FB              ; 32-bit, big, code, readable, present, DPL=3
+    int 0x31
+    jc .setup_fail_code_access
+
+    mov si, msg_code_ok
+    call print_string_pm
+
+    ; Query and allocate extended memory for heap
+    push es
+    push ds
+    pop es
+    mov ax, 0x0500              ; Get free memory info
+    mov di, mem_info
+    int 0x31
+    pop es
+
+    mov eax, [mem_info]         ; Largest free block
+    cmp eax, 0x10000
+    jbe .mem_fail
+    sub eax, 0x10000            ; Reserve 64KB for system
+
+    cmp eax, 0x1000000          ; Cap at 16MB
+    jbe .mem_size_ok
+    mov eax, 0x1000000
+.mem_size_ok:
+    mov [heap_size], eax
+
+    mov ax, 0x0501              ; Allocate memory block
+    mov cx, [heap_size]
+    mov bx, [heap_size+2]
+    int 0x31
+    jc .mem_fail
+    mov [ext_mem_addr], cx
+    mov [ext_mem_addr+2], bx
+    mov [ext_mem_handle], di
+    mov [ext_mem_handle+2], si
+
+    ; Get segment base for linear address calculation
+    mov ax, 0x0006
+    mov bx, [rm_ds_sel]
+    int 0x31
+    mov [seg_base_lo], dx
+    mov [seg_base_hi], cx
+
+    movzx eax, word [seg_base_hi]
+    shl eax, 16
+    mov ax, [seg_base_lo]
+    mov [seg_base_full], eax
+
+    ; Now jump to 32-bit TSR initialization code
+    ; Save 16-bit SP before switching to 32-bit mode
+    mov [rm_sp], sp
+    mov [rm_ss], ss
+    
+    ; Set up 32-bit data segments
+    mov ax, [pm_data_sel]
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+
+    ; Set up stack in extended memory
+    mov ss, ax
+    mov eax, [cs:ext_mem_addr]
+    add eax, [cs:heap_size]
+    mov esp, eax
+
+    ; Push parameters for TSR init
+    push dword [cs:seg_base_full]
+    push dword [cs:heap_size]
+    push dword [cs:ext_mem_addr]
+
+    ; Calculate linear address of pm_entry32_tsr
+    mov ax, 0x0006
+    mov bx, [cs:rm_cs_sel]
+    int 0x31
+    mov eax, ecx
+    shl eax, 16
+    mov ax, dx
+    add eax, pm_entry32_tsr
+
+    ; Push far pointer for retf: selector:offset
+    push dword [cs:pm_code_sel]
+    push eax
+
+    ; 32-bit far return to jump to pm_entry32_tsr
+    db 0x66
+    retf
+
+.alloc_fail:
+    mov si, msg_alloc_fail
+    call print_string
+    stc
+    ret
+
+.switch_fail:
+    mov si, msg_switch_fail
+    call print_string
+    stc
+    ret
+
+.desc_fail:
+    mov si, msg_desc_fail
+    call print_string_pm
+    stc
+    ret
+
+.setup_fail_data_base:
+    mov si, msg_data_base_fail
+    call print_string_pm
+    stc
+    ret
+
+.setup_fail_data_limit:
+    mov si, msg_data_limit_fail
+    call print_string_pm
+    stc
+    ret
+
+.setup_fail_data_access:
+    mov si, msg_data_access_fail
+    call print_string_pm
+    stc
+    ret
+
+.setup_fail_code_base:
+    mov si, msg_code_base_fail
+    call print_string_pm
+    stc
+    ret
+
+.setup_fail_code_limit:
+    mov si, msg_code_limit_fail
+    call print_string_pm
+    stc
+    ret
+
+.setup_fail_code_access:
+    mov si, msg_code_access_fail
+    call print_string_pm
+    stc
+    ret
+
+.mem_fail:
+    mov si, msg_mem_fail
+    call print_string_pm
+    stc
+    ret
+
+.load_fail:
+    mov si, msg_load_fail
+    call print_string_pm
     stc
     ret
 
@@ -721,6 +1425,446 @@ pm_entry32:
     hlt
 
 ; ============================================================================
+; 32-bit TSR Mode Entry Point
+; Loads RUNTIME.D32, initializes for library management, returns to 16-bit PM
+; ============================================================================
+
+pm_entry32_tsr:
+    ; Stack has:
+    ;   [esp+8]  = segment base
+    ;   [esp+4]  = heap size
+    ;   [esp+0]  = heap base
+
+    mov ebp, [esp+0]            ; EBP = heap_base (our state structure)
+    
+    ; Store segment base at heap+0
+    mov eax, [esp+8]
+    mov [ebp+0], eax            ; seg_base
+    
+    ; Store heap parameters
+    mov eax, [esp+0]
+    mov [ebp+4], eax            ; heap_base
+    mov eax, [esp+4]
+    mov [ebp+8], eax            ; heap_size
+    
+    ; Initialize heap pointer (skip first 64 bytes for state)
+    mov eax, [esp+0]
+    add eax, 64
+    mov [ebp+12], eax           ; heap_ptr
+    
+    ; Calculate runtime filename linear address
+    mov eax, runtime_filename
+    add eax, [ebp+0]
+    mov [ebp+20], eax           ; runtime_fn
+    
+    ; Print TSR init message
+    mov esi, msg_tsr_init
+    call get_linear_addr
+    call print_string_32
+    
+    ; Print loading message
+    mov esi, msg_tsr_loading
+    call get_linear_addr
+    call print_string_32
+    
+    ; Open RUNTIME.D32
+    mov esi, [ebp+20]
+    call dos_open_file
+    test eax, eax
+    js .tsr_open_failed
+    mov [pm_file_handle], eax
+    
+    ; Get file size
+    mov ebx, eax
+    call dos_file_size
+    test eax, eax
+    js .tsr_read_failed
+    mov [pm_file_size], eax
+    
+    ; Allocate memory for file
+    mov eax, [pm_file_size]
+    call pm_alloc
+    test eax, eax
+    jz .tsr_alloc_failed
+    mov [ebp+28], eax           ; file_buffer
+    
+    ; Read file
+    mov ebx, [pm_file_handle]
+    mov ecx, [ebp+28]
+    mov edx, [pm_file_size]
+    call dos_read_file_ext
+    test eax, eax
+    js .tsr_read_failed
+    
+    ; Close file
+    mov ebx, [pm_file_handle]
+    call dos_close_file
+    
+    ; Verify D32 magic
+    mov esi, [ebp+28]
+    cmp dword [esi], 0x21323344
+    jne .tsr_bad_magic
+    
+    ; Allocate and zero BSS section
+    mov esi, [ebp+28]
+    mov eax, [esi+24]           ; bss_size
+    test eax, eax
+    jz .tsr_no_bss
+    
+    push eax
+    call pm_alloc
+    pop ecx
+    test eax, eax
+    jz .tsr_alloc_failed
+    
+    mov [ebp+32], eax           ; bss_base
+    
+    ; Zero BSS
+    push edi
+    mov edi, eax
+    xor eax, eax
+    rep stosb
+    pop edi
+    jmp .tsr_bss_done
+
+.tsr_no_bss:
+    mov dword [ebp+32], 0
+
+.tsr_bss_done:
+    ; Apply relocations
+    mov esi, msg_tsr_relocs
+    call get_linear_addr
+    call print_string_32
+    
+    call apply_runtime_relocs
+    test eax, eax
+    jnz .tsr_reloc_failed
+    
+    mov esi, msg_tsr_relocs_ok
+    call get_linear_addr
+    call print_string_32
+    
+    ; Find TSR API functions in runtime's export table
+    ; d32_init_tsr, d32_load_library, d32_unload_library, d32_get_export
+    mov esi, msg_tsr_finding
+    call get_linear_addr
+    call print_string_32
+    
+    call find_tsr_exports
+    test eax, eax
+    jnz .tsr_export_failed
+    
+    mov esi, msg_tsr_found
+    call get_linear_addr
+    call print_string_32
+    
+    ; Call d32_init_tsr(heap_base, heap_size)
+    mov esi, msg_tsr_calling
+    call get_linear_addr
+    call print_string_32
+    
+    mov eax, [ebp+12]           ; heap_ptr (adjusted)
+    mov ebx, [ebp+8]            ; heap_size
+    
+    push ebx                    ; heap_size
+    push eax                    ; heap_base
+    mov eax, [pm_d32_init_tsr]
+    call eax
+    add esp, 8
+    
+    ; Mark TSR as initialized
+    mov dword [tsr_initialized], 1
+    
+    ; Print success
+    mov esi, msg_tsr_ready
+    call get_linear_addr
+    call print_string_32
+    
+    ; For now, exit cleanly via DOS after successful TSR initialization
+    ; The proper 32-bit to 16-bit return will be implemented later
+    ; This allows us to verify the init code works
+    
+    ; Print success message
+    mov esi, msg_tsr_installed
+    call get_linear_addr
+    call print_string_32
+    
+    ; Exit via DOS with code 0
+    mov eax, 0x4C00
+    call dos_int21
+    cli
+    hlt
+
+.tsr_open_failed:
+    mov esi, msg_open_fail
+    call get_linear_addr
+    call print_string_32
+    jmp .tsr_error
+
+.tsr_read_failed:
+    mov esi, msg_read_fail
+    call get_linear_addr
+    call print_string_32
+    jmp .tsr_error
+
+.tsr_alloc_failed:
+    mov esi, msg_alloc_failed
+    call get_linear_addr
+    call print_string_32
+    jmp .tsr_error
+
+.tsr_bad_magic:
+    mov esi, msg_bad_magic32
+    call get_linear_addr
+    call print_string_32
+    jmp .tsr_error
+
+.tsr_reloc_failed:
+    mov esi, msg_reloc_fail
+    call get_linear_addr
+    call print_string_32
+    jmp .tsr_error
+
+.tsr_export_failed:
+    mov esi, msg_export_fail
+    call get_linear_addr
+    call print_string_32
+    jmp .tsr_error
+
+.tsr_error:
+    ; Exit via DOS with error code 1
+    mov eax, 0x4C01
+    call dos_int21
+    cli
+    hlt
+
+; ============================================================================
+; Find TSR Export Functions in RUNTIME.D32
+; Looks for d32_init_tsr, d32_load_library, d32_unload_library, d32_get_export
+; Returns: EAX = 0 success, -1 error
+; ============================================================================
+
+find_tsr_exports:
+    push ebx
+    push ecx
+    push edx
+    push esi
+    push edi
+    
+    ; Get header
+    mov esi, [ebp+28]           ; file_buffer
+    
+    ; Get export info from header
+    ; Header layout: magic(4) version(2) flags(2) code_offset(4) code_size(4)
+    ;                data_offset(4) data_size(4) bss_size(4) entry_point(4)
+    ;                reloc_offset(4) reloc_count(2) export_count(2) export_offset(4)
+    ; export_count is at offset 38 (0x26), export_offset is at offset 40 (0x28)
+    movzx ecx, word [esi+38]    ; export_count (offset 0x26)
+    mov edx, [esi+40]           ; export_offset (offset 0x28)
+    add edx, esi                ; EDX = pointer to export table
+    
+    test ecx, ecx
+    jz .no_exports
+    
+    ; Iterate through exports
+.export_loop:
+    push ecx                    ; Save counter
+    
+    ; EDX points to export entry: offset(4), namelen(4), name(...)
+    mov eax, [edx]              ; offset from code base
+    add eax, [pm_rt_code_base]  ; absolute address
+    
+    ; Name starts at EDX+8
+    lea esi, [edx+8]
+    
+    ; Check for d32_init_tsr
+    push edx
+    mov edi, str_d32_init_tsr
+    call get_linear_addr_edi
+    call strcmp_32
+    pop edx
+    test eax, eax
+    jz .found_init_tsr
+    
+    ; Check for d32_load_library
+    lea esi, [edx+8]
+    push edx
+    mov edi, str_d32_load_library
+    call get_linear_addr_edi
+    call strcmp_32
+    pop edx
+    test eax, eax
+    jz .found_load_library
+    
+    ; Check for d32_unload_library
+    lea esi, [edx+8]
+    push edx
+    mov edi, str_d32_unload_library
+    call get_linear_addr_edi
+    call strcmp_32
+    pop edx
+    test eax, eax
+    jz .found_unload_library
+    
+    ; Check for d32_get_export
+    lea esi, [edx+8]
+    push edx
+    mov edi, str_d32_get_export
+    call get_linear_addr_edi
+    call strcmp_32
+    pop edx
+    test eax, eax
+    jz .found_get_export
+    
+.next_export:
+    ; Move to next export
+    mov eax, [edx+4]            ; namelen
+    add edx, 8                  ; skip offset and namelen
+    add edx, eax                ; skip name
+    
+    pop ecx
+    dec ecx
+    jnz .export_loop
+    
+    ; Check if we found all required exports
+    cmp dword [pm_d32_init_tsr], 0
+    je .no_exports
+    cmp dword [pm_d32_load_library], 0
+    je .no_exports
+    
+    ; d32_unload_library and d32_get_export are optional for basic testing
+    
+    xor eax, eax                ; Success
+    jmp .done
+
+.found_init_tsr:
+    mov eax, [edx]
+    add eax, [pm_rt_code_base]
+    mov [pm_d32_init_tsr], eax
+    jmp .next_export
+
+.found_load_library:
+    mov eax, [edx]
+    add eax, [pm_rt_code_base]
+    mov [pm_d32_load_library], eax
+    jmp .next_export
+
+.found_unload_library:
+    mov eax, [edx]
+    add eax, [pm_rt_code_base]
+    mov [pm_d32_unload_library], eax
+    jmp .next_export
+
+.found_get_export:
+    mov eax, [edx]
+    add eax, [pm_rt_code_base]
+    mov [pm_d32_get_export], eax
+    jmp .next_export
+
+.no_exports:
+    mov eax, -1
+
+.done:
+    pop edi
+    pop esi
+    pop edx
+    pop ecx
+    pop ebx
+    ret
+
+; Get linear address of string at EDI (like get_linear_addr but for EDI)
+get_linear_addr_edi:
+    add edi, [ebp+0]            ; Add segment base
+    ret
+
+; Simple string compare (ESI = str1, EDI = str2)
+; Returns EAX = 0 if equal
+strcmp_32:
+    push esi
+    push edi
+.cmp_loop:
+    mov al, [esi]
+    mov ah, [edi]
+    cmp al, ah
+    jne .not_equal
+    test al, al
+    jz .equal
+    inc esi
+    inc edi
+    jmp .cmp_loop
+.equal:
+    xor eax, eax
+    jmp .cmp_done
+.not_equal:
+    mov eax, 1
+.cmp_done:
+    pop edi
+    pop esi
+    ret
+
+; ============================================================================
+; 32-bit API Call Wrapper
+; Called from switch_to_pm_and_call via far call
+; Stack has: [esp+8] = arg2, [esp+4] = arg1, [esp+0] = return address
+; ============================================================================
+
+call_pm_api_32:
+    push ebp
+    mov ebp, esp
+    push ebx
+    push ecx
+    push edx
+    push esi
+    push edi
+    
+    ; Get the function to call
+    mov eax, [int_d3_func]
+    test eax, eax
+    jz .no_func
+    
+    ; Push arguments and call
+    mov ebx, [ebp+12]           ; arg2
+    mov ecx, [ebp+8]            ; arg1
+    
+    push ebx                    ; Second arg
+    push ecx                    ; First arg
+    call eax
+    add esp, 8
+    
+    ; Store result
+    mov [int_d3_result], eax
+    jmp .done
+
+.no_func:
+    mov dword [int_d3_result], 0
+
+.done:
+    pop edi
+    pop esi
+    pop edx
+    pop ecx
+    pop ebx
+    pop ebp
+    
+    ; Return to 16-bit mode
+    ; Need to switch back to 16-bit segments
+    mov ax, [cs:rm_ds_sel]
+    mov ds, ax
+    mov es, ax
+    mov ss, ax
+    mov sp, [cs:rm_sp]
+    
+    ; Load result into AX:DX for 16-bit code
+    mov eax, [int_d3_result]
+    mov edx, eax
+    shr edx, 16                 ; High word to DX
+    
+    ; Far return to 16-bit code (to api_call_return_16)
+    push word [cs:rm_cs_sel]
+    push word api_call_return_16
+    retf
+
+; ============================================================================
 ; Apply Relocations to RUNTIME.D32
 ; Returns: EAX = 0 success, -1 error
 ; ============================================================================
@@ -820,6 +1964,12 @@ apply_runtime_relocs:
     jnz .reloc_loop
 
 .relocs_done:
+    ; Save code_base and data_base to global variables for later use
+    mov eax, [esp+12]           ; code_base
+    mov [pm_rt_code_base], eax
+    mov eax, [esp+8]            ; data_base
+    mov [pm_rt_data_base], eax
+    
     add esp, 16                 ; Clean up local variables
     xor eax, eax
     jmp .done
@@ -1625,11 +2775,40 @@ pm_rt_code_base:  dd 0
 pm_rt_data_base:  dd 0
 pm_runtime_entry: dd 0
 
+; TSR mode function pointers (filled in by load_runtime_tsr)
+pm_d32_load_library:    dd 0
+pm_d32_unload_library:  dd 0
+pm_d32_get_export:      dd 0
+pm_d32_init_tsr:        dd 0
+
+; TSR mode state
+tsr_initialized:  dd 0       ; Non-zero if TSR runtime is ready
+tsr_ret_ptr:      dd 0       ; Far pointer for return to 16-bit code
+tsr_32bit_ready:  db 0       ; Non-zero if 32-bit runtime has been initialized
+
 ; ============================================================================
 ; Back to 16-bit code
 ; ============================================================================
 
 [BITS 16]
+
+; ============================================================================
+; TSR Return Points (called from 32-bit TSR init code)
+; ============================================================================
+
+tsr_return_16:
+    ; TSR init successful, return with CF=0
+    mov si, msg_tsr_pm_ok
+    call print_string_pm
+    clc
+    ret
+
+tsr_error_16:
+    ; TSR init failed, return with CF=1
+    mov si, msg_load_fail
+    call print_string_pm
+    stc
+    ret
 
 ; ============================================================================
 ; Print String (Real Mode)
@@ -1726,6 +2905,11 @@ section .data
 ; Messages
 msg_starting:    db "D32 Loader v1.0", 13, 10, 0
 msg_usage:       db "Usage: d32load <file.d32>", 13, 10, 0
+msg_tsr_starting: db "D32 Bridge v1.0 - Installing TSR...", 13, 10, 0
+msg_tsr_installed: db "INT D3h API installed. TSR resident.", 13, 10, 0
+msg_already_installed: db "D32 Bridge already installed.", 13, 10, 0
+msg_tsr_pm_ok:   db "TSR protected mode ready.", 13, 10, 0
+msg_load_fail:   db "Error: Failed to load runtime.", 13, 10, 0
 msg_no_dpmi:     db "Error: No DPMI host found. Run CWSDPMI first.", 13, 10, 0
 msg_dpmi_found:  db "DPMI host detected.", 13, 10, 0
 msg_entering_pm: db "Entering PM...", 13, 10, 0
@@ -1769,6 +2953,23 @@ msg_open_fail:   db "Error: Cannot open file.", 13, 10, 0
 msg_read_fail:   db "Error: Cannot read file.", 13, 10, 0
 msg_alloc_failed: db "Error: Heap allocation failed.", 13, 10, 0
 msg_bad_magic32: db "Error: Invalid D32 file.", 13, 10, 0
+msg_export_fail: db "Error: Required exports not found.", 13, 10, 0
+
+; TSR mode messages
+msg_tsr_init:    db "Initializing TSR runtime...", 13, 10, 0
+msg_tsr_ready:   db "TSR runtime ready.", 13, 10, 0
+msg_tsr_loading: db "Loading RUNTIME.D32...", 13, 10, 0
+msg_tsr_relocs:  db "Applying relocations...", 13, 10, 0
+msg_tsr_relocs_ok: db "Relocations OK.", 13, 10, 0
+msg_tsr_finding: db "Finding TSR exports...", 13, 10, 0
+msg_tsr_found:   db "TSR exports found.", 13, 10, 0
+msg_tsr_calling: db "Calling d32_init_tsr...", 13, 10, 0
+
+; TSR export names (for finding functions)
+str_d32_init_tsr:       db "d32_init_tsr", 0
+str_d32_load_library:   db "d32_load_library", 0
+str_d32_unload_library: db "d32_unload_library", 0
+str_d32_get_export:     db "d32_get_export", 0
 
 section .bss
 
@@ -1804,5 +3005,20 @@ mem_info:        resd 12
 rm_sp:           resw 1
 rm_ss:           resw 1
 
-; End of program marker
+; TSR data
+old_int_d3:      resd 1          ; Original INT D3h vector
+tsr_mode:        resb 1          ; 1 if running in TSR mode
+
+; API call state (used by switch_to_pm_and_call)
+int_d3_func:     resd 1          ; Function pointer to call
+int_d3_arg1:     resd 1          ; First argument
+int_d3_arg2:     resd 1          ; Second argument
+int_d3_result:   resd 1          ; Result from call
+saved_sp:        resw 1          ; Saved 16-bit SP
+saved_ss:        resw 1          ; Saved 16-bit SS
+
+; End of program marker for memory calculation
 program_end:
+
+; TSR end marker (includes all resident code)
+tsr_end:

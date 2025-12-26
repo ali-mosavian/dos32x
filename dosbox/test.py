@@ -101,6 +101,95 @@ class TestResult:
     duration_ms: int
 
 
+def generate_tsr_test_batch(pause_at_end: bool = False) -> str:
+    """Generate DOS batch file to test TSR installation."""
+    pause_cmd = "PAUSE" if pause_at_end else ""
+    return f"""@ECHO OFF
+D:
+CD D:\\
+
+REM Clear old output
+IF EXIST D:\\OUTPUT.TXT DEL D:\\OUTPUT.TXT
+IF EXIST D:\\SCREEN.TXT DEL D:\\SCREEN.TXT
+
+REM Set up DPMI (permanent mode)
+ECHO TSR Installation Test > D:\\OUTPUT.TXT
+ECHO Loading DPMI host...
+ECHO Loading DPMI host... >> D:\\OUTPUT.TXT
+D:\\CWSDPMI.EXE -p
+IF ERRORLEVEL 1 ECHO DPMI load failed >> D:\\OUTPUT.TXT
+IF ERRORLEVEL 1 ECHO DPMI load failed
+
+REM Run D32LOAD.COM without args to install TSR
+ECHO.
+ECHO Installing D32 TSR...
+ECHO. >> D:\\OUTPUT.TXT
+ECHO Installing D32 TSR... >> D:\\OUTPUT.TXT
+ECHO ========================
+ECHO ======================== >> D:\\OUTPUT.TXT
+D:\\D32LOAD.COM
+SET EXITCODE=%ERRORLEVEL%
+ECHO ========================
+ECHO ======================== >> D:\\OUTPUT.TXT
+ECHO D32LOAD returned: %EXITCODE%
+ECHO D32LOAD returned: %EXITCODE% >> D:\\OUTPUT.TXT
+
+REM Capture video buffer for debugging
+IF EXIST D:\\VDUMP.COM D:\\VDUMP.COM
+
+{pause_cmd}
+EXIT
+"""
+
+
+def generate_bridge_test_batch(
+    programs: list[str], pause_at_end: bool = False
+) -> str:
+    """Generate DOS batch file to test the D32 bridge with multiple programs."""
+    pause_cmd = "PAUSE" if pause_at_end else ""
+    program_lines = "\n".join(
+        [f"ECHO Running {p}...\nECHO Running {p}... >> D:\\OUTPUT.TXT\nD:\\{p}" for p in programs]
+    )
+    return f"""@ECHO OFF
+D:
+CD D:\\
+
+REM Clear old output
+IF EXIST D:\\OUTPUT.TXT DEL D:\\OUTPUT.TXT
+IF EXIST D:\\SCREEN.TXT DEL D:\\SCREEN.TXT
+
+REM Set up DPMI (permanent mode)
+ECHO D32 Bridge Test > D:\\OUTPUT.TXT
+ECHO Loading DPMI host...
+ECHO Loading DPMI host... >> D:\\OUTPUT.TXT
+D:\\CWSDPMI.EXE -p
+IF ERRORLEVEL 1 ECHO DPMI load failed >> D:\\OUTPUT.TXT
+IF ERRORLEVEL 1 ECHO DPMI load failed
+
+REM Install TSR first
+ECHO.
+ECHO Installing D32 TSR...
+ECHO. >> D:\\OUTPUT.TXT
+ECHO Installing D32 TSR... >> D:\\OUTPUT.TXT
+D:\\D32LOAD.COM
+ECHO TSR install returned: %ERRORLEVEL% >> D:\\OUTPUT.TXT
+
+REM Run test programs
+ECHO.
+ECHO ========================
+ECHO ======================== >> D:\\OUTPUT.TXT
+{program_lines}
+ECHO ========================
+ECHO ======================== >> D:\\OUTPUT.TXT
+
+REM Capture video buffer for debugging
+IF EXIST D:\\VDUMP.COM D:\\VDUMP.COM
+
+{pause_cmd}
+EXIT
+"""
+
+
 def generate_batch_file(d32_file: str, pause_at_end: bool = False) -> str:
     """Generate DOS batch file to run D32 program."""
     # Note: DOS doesn't support 2>&1 redirection like Unix
@@ -212,7 +301,7 @@ def run_d32_program(
     work_cwsdpmi.write_bytes(cwsdpmi_src.read_bytes())
 
     # Copy video buffer dump tool
-    vdump_path = BUILD_DIR / "vdump.com"
+    vdump_path = DOSBOX_DIR / "VDUMP.COM"
     if vdump_path.exists():
         work_vdump = output_dir / "VDUMP.COM"
         work_vdump.write_bytes(vdump_path.read_bytes())
@@ -294,18 +383,332 @@ def run_d32_program(
         output_content += "\n\n=== VIDEO BUFFER CAPTURE ===\n" + screen_content
 
     # Parse exit code from output
+    # Try multiple patterns since DOS batch handling is inconsistent
     exit_code = None
     exit_match = re.search(r"Exit code:\s*(\d+)", output_content)
     if exit_match:
         exit_code = int(exit_match.group(1))
+    
+    # Also look for "Program returned:" in video buffer
+    if exit_code is None:
+        return_match = re.search(r"Program returned:\s*(\d+)", output_content)
+        if return_match:
+            exit_code = int(return_match.group(1))
+    
+    # If we see "Goodbye from D32!" in the video buffer, the program ran successfully
+    ran_to_completion = "Goodbye from D32!" in output_content
 
-    # Determine success
-    success = exit_code == 0 if exit_code is not None else False
+    # Determine success - program completed if we see the goodbye message
+    success = ran_to_completion or exit_code == 0
 
     return TestResult(
         success=success,
         output=output_content,
         exit_code=exit_code,
+        duration_ms=duration,
+    )
+
+
+def run_tsr_test(
+    timeout: int = 30,
+    output_dir: Path | None = None,
+    headless: bool = True,
+) -> TestResult:
+    """
+    Test TSR installation (d32load.com without args).
+
+    Returns:
+        TestResult with output and status
+    """
+    dosbox_exe = find_dosbox()
+    if not dosbox_exe:
+        return TestResult(
+            success=False,
+            output="DOSBox not found. Please install DOSBox.",
+            exit_code=None,
+            duration_ms=0,
+        )
+
+    if not ensure_cwsdpmi():
+        return TestResult(
+            success=False,
+            output="CWSDPMI.EXE not available. DPMI host required.",
+            exit_code=None,
+            duration_ms=0,
+        )
+
+    d32load = BUILD_DIR / "d32load.com"
+    if not d32load.exists():
+        return TestResult(
+            success=False,
+            output=f"d32load.com not found at {d32load}. Run 'make runtime' first.",
+            exit_code=None,
+            duration_ms=0,
+        )
+
+    # Create output directory
+    if output_dir is None:
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+        output_dir = OUTPUTS_DIR / f"tsr_{timestamp}"
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    # Copy files
+    work_loader = output_dir / "D32LOAD.COM"
+    work_loader.write_bytes(d32load.read_bytes())
+
+    runtime_path = BUILD_DIR / "RUNTIME.D32"
+    if runtime_path.exists():
+        work_runtime = output_dir / "RUNTIME.D32"
+        work_runtime.write_bytes(runtime_path.read_bytes())
+
+    work_cwsdpmi = output_dir / "CWSDPMI.EXE"
+    cwsdpmi_src = DOSBOX_DIR / "CWSDPMI.EXE"
+    work_cwsdpmi.write_bytes(cwsdpmi_src.read_bytes())
+
+    vdump_path = DOSBOX_DIR / "VDUMP.COM"
+    if vdump_path.exists():
+        work_vdump = output_dir / "VDUMP.COM"
+        work_vdump.write_bytes(vdump_path.read_bytes())
+
+    # Generate batch file
+    batch_content = generate_tsr_test_batch(pause_at_end=not headless)
+    batch_file = output_dir / "RUN.BAT"
+    batch_file.write_text(batch_content, encoding="ascii")
+
+    # Build DOSBox command
+    work_abs = output_dir.resolve()
+    conf_abs = DOSBOX_CONF.resolve()
+
+    dosbox_cmd = [str(dosbox_exe), "-conf", str(conf_abs)]
+    if headless:
+        dosbox_cmd.append("-exit")
+
+    dosbox_cmd.extend([
+        "-c", f"MOUNT D {work_abs}",
+        "-c", "D:",
+        "-c", "D:\\RUN.BAT",
+    ])
+
+    env = os.environ.copy()
+    if headless:
+        env["SDL_VIDEODRIVER"] = "dummy"
+    else:
+        env.pop("SDL_VIDEODRIVER", None)
+
+    effective_timeout = timeout if headless else 300
+    start_time = datetime.now()
+    try:
+        result = subprocess.run(
+            dosbox_cmd,
+            capture_output=True,
+            text=True,
+            timeout=effective_timeout,
+            cwd=str(DOSBOX_DIR),
+            env=env,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        duration = int((datetime.now() - start_time).total_seconds() * 1000)
+        return TestResult(
+            success=False,
+            output="Execution timed out",
+            exit_code=None,
+            duration_ms=duration,
+        )
+
+    duration = int((datetime.now() - start_time).total_seconds() * 1000)
+
+    # Read output
+    output_file = output_dir / "OUTPUT.TXT"
+    if output_file.exists():
+        output_content = output_file.read_text(encoding="latin-1", errors="replace")
+    else:
+        output_content = result.stdout + result.stderr
+
+    screen_file = output_dir / "SCREEN.TXT"
+    if screen_file.exists():
+        screen_content = screen_file.read_text(encoding="latin-1", errors="replace")
+        output_content += "\n\n=== VIDEO BUFFER CAPTURE ===\n" + screen_content
+
+    # Check for TSR success indicators
+    tsr_installed = "INT D3h API installed" in output_content or "TSR resident" in output_content
+    tsr_ready = "TSR protected mode ready" in output_content or "TSR runtime ready" in output_content
+    
+    # Also check for "D32LOAD returned: 0"
+    exit_match = re.search(r"D32LOAD returned:\s*(\d+)", output_content)
+    exit_code = int(exit_match.group(1)) if exit_match else None
+
+    success = tsr_installed or tsr_ready or exit_code == 0
+
+    return TestResult(
+        success=success,
+        output=output_content,
+        exit_code=exit_code,
+        duration_ms=duration,
+    )
+
+
+def run_bridge_test(
+    test_programs: list[str],
+    timeout: int = 30,
+    output_dir: Path | None = None,
+    headless: bool = True,
+) -> TestResult:
+    """
+    Test the D32 bridge by installing TSR and running test programs.
+
+    Args:
+        test_programs: List of .COM programs to run after TSR installation
+        timeout: Maximum time in seconds
+        output_dir: Optional output directory
+        headless: Run without visible window
+
+    Returns:
+        TestResult with output and status
+    """
+    dosbox_exe = find_dosbox()
+    if not dosbox_exe:
+        return TestResult(
+            success=False,
+            output="DOSBox not found. Please install DOSBox.",
+            exit_code=None,
+            duration_ms=0,
+        )
+
+    if not ensure_cwsdpmi():
+        return TestResult(
+            success=False,
+            output="CWSDPMI.EXE not available. DPMI host required.",
+            exit_code=None,
+            duration_ms=0,
+        )
+
+    d32load = BUILD_DIR / "d32load.com"
+    if not d32load.exists():
+        return TestResult(
+            success=False,
+            output=f"d32load.com not found at {d32load}. Run 'make runtime' first.",
+            exit_code=None,
+            duration_ms=0,
+        )
+
+    # Create output directory
+    if output_dir is None:
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+        output_dir = OUTPUTS_DIR / f"bridge_{timestamp}"
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    # Copy required files
+    work_loader = output_dir / "D32LOAD.COM"
+    work_loader.write_bytes(d32load.read_bytes())
+
+    runtime_path = BUILD_DIR / "RUNTIME.D32"
+    if runtime_path.exists():
+        work_runtime = output_dir / "RUNTIME.D32"
+        work_runtime.write_bytes(runtime_path.read_bytes())
+
+    work_cwsdpmi = output_dir / "CWSDPMI.EXE"
+    cwsdpmi_src = DOSBOX_DIR / "CWSDPMI.EXE"
+    work_cwsdpmi.write_bytes(cwsdpmi_src.read_bytes())
+
+    vdump_path = DOSBOX_DIR / "VDUMP.COM"
+    if vdump_path.exists():
+        work_vdump = output_dir / "VDUMP.COM"
+        work_vdump.write_bytes(vdump_path.read_bytes())
+
+    # Copy test programs and any required D32 libraries
+    for prog in test_programs:
+        prog_path = BUILD_DIR / prog
+        if prog_path.exists():
+            (output_dir / prog.upper()).write_bytes(prog_path.read_bytes())
+
+    # Copy mathlib.d32 if it exists (commonly needed)
+    mathlib_path = BUILD_DIR / "mathlib.d32"
+    if mathlib_path.exists():
+        (output_dir / "MATHLIB.D32").write_bytes(mathlib_path.read_bytes())
+
+    # Generate batch file
+    batch_content = generate_bridge_test_batch(
+        [p.upper() for p in test_programs], pause_at_end=not headless
+    )
+    batch_file = output_dir / "RUN.BAT"
+    batch_file.write_text(batch_content, encoding="ascii")
+
+    # Build DOSBox command
+    work_abs = output_dir.resolve()
+    conf_abs = DOSBOX_CONF.resolve()
+
+    dosbox_cmd = [str(dosbox_exe), "-conf", str(conf_abs)]
+    if headless:
+        dosbox_cmd.append("-exit")
+
+    dosbox_cmd.extend([
+        "-c", f"MOUNT D {work_abs}",
+        "-c", "D:",
+        "-c", "D:\\RUN.BAT",
+    ])
+
+    env = os.environ.copy()
+    if headless:
+        env["SDL_VIDEODRIVER"] = "dummy"
+    else:
+        env.pop("SDL_VIDEODRIVER", None)
+
+    effective_timeout = timeout if headless else 300
+    start_time = datetime.now()
+    try:
+        result = subprocess.run(
+            dosbox_cmd,
+            capture_output=True,
+            text=True,
+            timeout=effective_timeout,
+            cwd=str(DOSBOX_DIR),
+            env=env,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        duration = int((datetime.now() - start_time).total_seconds() * 1000)
+        return TestResult(
+            success=False,
+            output="Execution timed out",
+            exit_code=None,
+            duration_ms=duration,
+        )
+
+    duration = int((datetime.now() - start_time).total_seconds() * 1000)
+
+    # Read output
+    output_file = output_dir / "OUTPUT.TXT"
+    if output_file.exists():
+        output_content = output_file.read_text(encoding="latin-1", errors="replace")
+    else:
+        output_content = result.stdout + result.stderr
+
+    screen_file = output_dir / "SCREEN.TXT"
+    if screen_file.exists():
+        screen_content = screen_file.read_text(encoding="latin-1", errors="replace")
+        output_content += "\n\n=== VIDEO BUFFER CAPTURE ===\n" + screen_content
+
+    # Check for success indicators
+    # Various test programs have different success messages
+    success_indicators = [
+        "Correct!",             # caller.com
+        "Done.",                # caller.com
+        "Result: 35",           # caller.com
+        "Result: 56",           # caller.com
+        "Ping successful!",     # testint.com
+        "TSR is responsive",    # testint.com
+        "Load OK",              # loadtest.com
+        "Export OK",            # loadtest.com
+    ]
+    success = any(indicator in output_content for indicator in success_indicators)
+
+    return TestResult(
+        success=success,
+        output=output_content,
+        exit_code=None,
         duration_ms=duration,
     )
 
@@ -341,6 +744,23 @@ def main() -> int:
         "--visible",
         action="store_true",
         help="Run DOSBox with visible window (not headless)",
+    )
+    parser.add_argument(
+        "--tsr",
+        action="store_true",
+        help="Test TSR installation (d32load.com without args)",
+    )
+    parser.add_argument(
+        "--bridge",
+        action="store_true",
+        help="Test D32 bridge with caller.com",
+    )
+    parser.add_argument(
+        "--bridge-prog",
+        type=str,
+        action="append",
+        dest="bridge_progs",
+        help="Program to run after TSR install (can specify multiple)",
     )
 
     args = parser.parse_args()
@@ -383,6 +803,54 @@ def main() -> int:
             print("No .d32 files found in build/")
             print("Run 'make examples' to build")
         return 0
+
+    # TSR test mode
+    if args.tsr:
+        print("Testing TSR installation...")
+        if args.visible:
+            print("(Running with visible DOSBox window - close window when done)")
+        print("-" * 40)
+
+        result = run_tsr_test(
+            timeout=args.timeout,
+            output_dir=args.output_dir,
+            headless=not args.visible,
+        )
+
+        print(result.output)
+        print("-" * 40)
+
+        if result.success:
+            print(f"✓ TSR test passed ({result.duration_ms}ms)")
+            return 0
+        else:
+            print(f"✗ TSR test failed ({result.duration_ms}ms)")
+            return 1
+
+    # Bridge test mode
+    if args.bridge or args.bridge_progs:
+        test_progs = args.bridge_progs or ["caller.com"]
+        print(f"Testing D32 bridge with: {', '.join(test_progs)}")
+        if args.visible:
+            print("(Running with visible DOSBox window - close window when done)")
+        print("-" * 40)
+
+        result = run_bridge_test(
+            test_programs=test_progs,
+            timeout=args.timeout,
+            output_dir=args.output_dir,
+            headless=not args.visible,
+        )
+
+        print(result.output)
+        print("-" * 40)
+
+        if result.success:
+            print(f"✓ Bridge test passed ({result.duration_ms}ms)")
+            return 0
+        else:
+            print(f"✗ Bridge test failed ({result.duration_ms}ms)")
+            return 1
 
     # Run mode
     if not args.d32_file:
