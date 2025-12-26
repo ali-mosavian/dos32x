@@ -1,0 +1,21 @@
+# Build outputs
+build/
+*.o
+*.com
+*.d32
+
+# DOSBox test artifacts
+dosbox/outputs/
+dosbox/CWSDPMI.EXE
+
+# Generated diagrams
+*.png
+
+# Editor/IDE
+.vscode/
+*.swp
+*~
+
+# macOS
+.DS_Store
+
