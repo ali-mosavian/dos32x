@@ -1,6 +1,7 @@
-# D32 - DOS 32-bit Protected Mode Loader
+# D32 - DOS 32-bit Protected Mode Loader & Library Bridge
 
 A DPMI-based system for loading and executing 32-bit C code in DOS protected mode.
+D32 acts as a bridge allowing real-mode DOS programs to load and call 32-bit library functions.
 
 ## Overview
 
@@ -8,6 +9,48 @@ D32 provides a complete toolchain for running 32-bit programs in DOS:
 - **d32pack**: Converts ELF object files to the D32 binary format
 - **d32load.com**: Real-mode stub that initializes DPMI and loads the runtime
 - **RUNTIME.D32**: Protected-mode runtime that loads user programs
+- **RUNTIME.BIN**: Fixed-address flat binary runtime (new library architecture)
+- **d32lib.obj**: Linkable 16-bit library for real-mode callers
+- **mathlib.d32**: Example 32-bit library with exported functions
+
+## Two Usage Modes
+
+### 1. Program Mode (Original)
+Load and run complete 32-bit programs:
+```
+d32load.com hello.d32
+```
+
+### 2. Library Mode (New)
+Load 32-bit libraries from real-mode programs and call their exported functions:
+```asm
+%include "d32lib.inc"
+
+start:
+    call d32_init           ; Initialize D32 (enters PM, loads runtime)
+    
+    mov dx, lib_name
+    call d32_load           ; Load MATHLIB.D32 -> AX = handle
+    mov [handle], ax
+    
+    mov bx, [handle]
+    mov dx, func_name
+    call d32_get_func       ; Get callback -> DX:AX = far pointer
+    mov [func_ptr], ax
+    mov [func_ptr+2], dx
+    
+    push word 25            ; arg2
+    push word 10            ; arg1
+    call far [func_ptr]     ; Returns result in AX
+    add sp, 4               ; Result: 35
+
+    call d32_exit
+    mov ax, 0x4C00
+    int 0x21
+
+lib_name:  db "MATHLIB.D32", 0
+func_name: db "add", 0
+```
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────┐
@@ -470,14 +513,93 @@ d32/
     └── vdump.asm          # Video buffer capture
 ```
 
+## Library Mode Architecture
+
+The library mode allows real-mode programs to call 32-bit functions:
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│                    Library Mode Architecture                            │
+├─────────────────────────────────────────────────────────────────────────┤
+│                                                                         │
+│  Real Mode (16-bit)                    Protected Mode (32-bit)          │
+│  ─────────────────────                 ─────────────────────            │
+│                                                                         │
+│  ┌──────────────────┐                  ┌──────────────────────────┐    │
+│  │ caller.com       │                  │ RUNTIME.BIN @ 0x400000   │    │
+│  │                  │                  │                          │    │
+│  │ d32_init() ──────────────────────▶ │ _start()                 │    │
+│  │                  │  DPMI entry     │   - Initialize heap      │    │
+│  │                  │                  │   - Setup library table  │    │
+│  │ d32_load() ─────────────────────▶  │                          │    │
+│  │                  │  INT D3h/API    │ rt_load_library()        │    │
+│  │                  │                  │   - Load D32 file        │    │
+│  │                  │                  │   - Apply relocations    │    │
+│  │                  │                  │   - Resolve imports      │    │
+│  │                  │                  │                          │    │
+│  │ d32_get_func() ────────────────▶   │ rt_get_export()          │    │
+│  │   returns ◀─────────────────────── │   - Find export          │    │
+│  │   callback addr                    │                          │    │
+│  │                  │                  │ rt_alloc_callback()      │    │
+│  │ call far [cb] ──────────────────▶  │   - DPMI 0x0303          │    │
+│  │   result ◀──────────────────────── │   - Returns RM callback  │    │
+│  │                  │                  │                          │    │
+│  │                  │  ┌────────────┐ │ ┌────────────────────┐   │    │
+│  │                  │  │ callback   │ │ │ mathlib.d32        │   │    │
+│  │                  │  │ thunk      │─┼▶│ add(a,b)           │   │    │
+│  │                  │  │ marshals   │ │ │ multiply(a,b)      │   │    │
+│  │                  │  │ args 16→32 │ │ │ ...                │   │    │
+│  │                  │  └────────────┘ │ └────────────────────┘   │    │
+│  └──────────────────┘                  └──────────────────────────┘    │
+│                                                                         │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+### Creating a D32 Library
+
+```c
+/* mathlib.c - Example D32 Library */
+#include <stdint.h>
+
+/* Export these functions (no _main needed) */
+int32_t add(int32_t a, int32_t b) {
+    return a + b;
+}
+
+int32_t multiply(int32_t a, int32_t b) {
+    return a * b;
+}
+```
+
+Build as library (no entry point):
+```bash
+x86_64-elf-gcc -m32 -ffreestanding -nostdlib -c mathlib.c -o mathlib.o
+./build/d32pack mathlib.o -o mathlib.d32 -l  # -l = library mode
+```
+
+### d32lib API Functions
+
+| Function | Description |
+|----------|-------------|
+| `d32_init` | Initialize D32 runtime (enters PM) |
+| `d32_load(filename)` | Load D32 library, returns handle |
+| `d32_get_func(handle, name)` | Get callable address for export |
+| `d32_unload(handle)` | Unload library |
+| `d32_exit` | Clean up D32 |
+
 ## Known Issues
 
-1. **printf with format specifiers crashes**
+1. **DOSBox DPMI Compatibility**
+   - CWSDPMI shows "Protected mode not accessible" in DOSBox/DOSBox-X
+   - This is a DOSBox emulation limitation
+   - For testing, use QEMU with FreeDOS or real DOS hardware
+
+2. **printf with format specifiers crashes**
    - `printf("value=%d", x)` causes a page fault
    - Root cause: Static digit arrays have relocation issues
    - Workaround: Use `puts()` for string output
 
-2. **Exit code detection unreliable**
+3. **Exit code detection unreliable**
    - Test framework sometimes fails to capture exit code
    - Programs run correctly but test reports failure
 
