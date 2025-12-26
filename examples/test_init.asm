@@ -1,6 +1,7 @@
 ; test_init.asm - Test D32 initialization
 ;
 ; Standalone COM file that tests DPMI and runtime loading.
+; Uses INT 10h (BIOS) for printing to avoid corrupting ES.
 ;
 ; Build: nasm -f bin -o test_init.com examples/test_init.asm
 
@@ -11,22 +12,27 @@ section .text
 
 start:
     ; Shrink memory block to release memory for DPMI
+    mov bx, program_end
+    sub bx, start
+    add bx, 0x100           ; Add PSP
+    add bx, 0x200           ; Add stack
+    shr bx, 4               ; Convert to paragraphs
+    add bx, 1               ; Round up
+    add bx, 0x10            ; Extra margin
+    
     push cs
     pop es
-    mov bx, 256             ; 4KB in paragraphs 
     mov ah, 0x4A
     int 0x21
     ; Ignore errors
     
     ; Print banner
-    mov dx, msg_banner
-    mov ah, 9
-    int 0x21
+    mov si, msg_banner
+    call print_string
     
     ; Detect DPMI
-    mov dx, msg_dpmi
-    mov ah, 9
-    int 0x21
+    mov si, msg_dpmi
+    call print_string
     
     mov ax, 0x1687
     int 0x2F
@@ -39,45 +45,34 @@ start:
     mov [dpmi_entry], di
     mov [dpmi_entry+2], es
     
-    ; Print DPMI info
-    mov dx, msg_dpmi_ok
-    mov ah, 9
-    int 0x21
+    ; Print DPMI found
+    mov si, msg_dpmi_ok
+    call print_string
     
     ; Print flags
-    mov dx, msg_flags
-    mov ah, 9
-    int 0x21
+    mov si, msg_flags
+    call print_string
     mov ax, [dpmi_flags]
     call print_hex16
-    mov dx, msg_crlf
-    mov ah, 9
-    int 0x21
+    call print_crlf
     
     ; Print para
-    mov dx, msg_para
-    mov ah, 9
-    int 0x21
+    mov si, msg_para
+    call print_string
     mov ax, [dpmi_para]
     call print_hex16
-    mov dx, msg_crlf
-    mov ah, 9
-    int 0x21
+    call print_crlf
     
     ; Print entry
-    mov dx, msg_entry
-    mov ah, 9
-    int 0x21
+    mov si, msg_entry
+    call print_string
     mov ax, [dpmi_entry+2]
     call print_hex16
-    mov dl, ':'
-    mov ah, 2
-    int 0x21
+    mov al, ':'
+    call print_char
     mov ax, [dpmi_entry]
     call print_hex16
-    mov dx, msg_crlf
-    mov ah, 9
-    int 0x21
+    call print_crlf
     
     ; Check 32-bit support
     test word [dpmi_flags], 1
@@ -88,9 +83,8 @@ start:
     test bx, bx
     jz .no_private
     
-    mov dx, msg_alloc
-    mov ah, 9
-    int 0x21
+    mov si, msg_alloc
+    call print_string
     
     ; Allocate memory for private data
     mov bx, [dpmi_para]
@@ -100,17 +94,11 @@ start:
     mov [private_seg], ax
     
     ; Print allocated segment
-    push ax
-    mov dx, msg_got_seg
-    mov ah, 9
-    int 0x21
-    pop ax
-    push ax
+    mov si, msg_got_seg
+    call print_string
+    mov ax, [private_seg]
     call print_hex16
-    mov dx, msg_crlf
-    mov ah, 9
-    int 0x21
-    pop ax
+    call print_crlf
     
     ; Set ES to private data segment
     mov es, ax
@@ -120,30 +108,13 @@ start:
     ; No private data needed - ES = CS
     push cs
     pop es
-    mov dx, msg_no_priv
-    mov ah, 9
-    int 0x21
-    
+    mov si, msg_no_priv
+    call print_string
+
 .have_private:
-    ; Enter protected mode - save ES for later
-    mov [saved_es], es
-    
-    mov dx, msg_enter_pm
-    mov ah, 9
-    int 0x21
-    
-    ; Print ES value for debugging
-    mov dx, msg_es_val
-    mov ah, 9
-    int 0x21
-    mov ax, [saved_es]
-    call print_hex16
-    mov dx, msg_crlf
-    mov ah, 9
-    int 0x21
-    
-    ; Restore ES for DPMI entry
-    mov es, [saved_es]
+    ; Enter protected mode
+    mov si, msg_enter_pm
+    call print_string
     
     ; Request 32-bit client (AX=1) - CWSDPMI only supports 32-bit
     mov ax, 1               ; 32-bit client
@@ -151,100 +122,171 @@ start:
     jc .pm_fail
     
     ; Now in 16-bit PM!
-    mov dx, msg_pm_ok
-    mov ah, 9
-    int 0x21
+    mov si, msg_pm_ok
+    call print_string
     
-    ; Try to open RUNTIME.BIN using DOS file I/O
-    mov dx, msg_open
-    mov ah, 9
-    int 0x21
+    ; Allocate LDT descriptors for 32-bit segments
+    mov si, msg_alloc_ldt
+    call print_string
     
-    ; Open file for reading
-    mov ax, 0x3D00
-    mov dx, runtime_file
-    int 0x21
-    jc .open_fail
-    mov [file_handle], ax
+    mov cx, 2               ; 2 descriptors (code + data)
+    xor ax, ax              ; DPMI 0x0000 - allocate LDT descriptors
+    int 0x31
+    jc .ldt_fail
     
-    mov dx, msg_open_ok
-    mov ah, 9
-    int 0x21
+    mov [pm_code_sel], ax
+    add ax, 8
+    mov [pm_data_sel], ax
     
-    ; Get file size
-    mov bx, [file_handle]
-    mov ax, 0x4202
+    mov si, msg_ldt_ok
+    call print_string
+    
+    mov ax, [pm_code_sel]
+    call print_hex16
+    mov al, ' '
+    call print_char
+    mov ax, [pm_data_sel]
+    call print_hex16
+    call print_crlf
+    
+    ; Set up 32-bit data segment (flat 4GB from base 0)
+    mov si, msg_setup_data
+    call print_string
+    
+    mov ax, 0x0007          ; Set segment base
+    mov bx, [pm_data_sel]
+    xor cx, cx              ; Base = 0
+    xor dx, dx
+    int 0x31
+    jc .setup_fail
+    
+    mov ax, 0x0008          ; Set segment limit
+    mov bx, [pm_data_sel]
+    mov cx, 0x000F          ; 4GB limit (with granularity)
+    mov dx, 0xFFFF
+    int 0x31
+    jc .setup_fail
+    
+    mov ax, 0x0009          ; Set access rights
+    mov bx, [pm_data_sel]
+    mov cx, 0xC0F3          ; 32-bit, big, data, writable, present, DPL=3
+    int 0x31
+    jc .setup_fail
+    
+    mov si, msg_data_ok
+    call print_string
+    
+    ; Set up 32-bit code segment (flat 4GB from base 0)
+    mov si, msg_setup_code
+    call print_string
+    
+    mov ax, 0x0007          ; Set segment base
+    mov bx, [pm_code_sel]
     xor cx, cx
     xor dx, dx
-    int 0x21
-    jc .size_fail
+    int 0x31
+    jc .setup_fail
     
-    mov [file_size], ax
-    mov [file_size+2], dx
+    mov ax, 0x0008          ; Set segment limit
+    mov bx, [pm_code_sel]
+    mov cx, 0x000F
+    mov dx, 0xFFFF
+    int 0x31
+    jc .setup_fail
     
-    mov ax, 0x4200
-    xor cx, cx
-    xor dx, dx
-    int 0x21
+    mov ax, 0x0009          ; Set access rights
+    mov bx, [pm_code_sel]
+    mov cx, 0xC0FB          ; 32-bit, big, code, readable, present, DPL=3
+    int 0x31
+    jc .setup_fail
     
-    mov dx, msg_size_ok
-    mov ah, 9
-    int 0x21
+    mov si, msg_code_ok
+    call print_string
     
-    mov ax, [file_size]
-    call print_dec16
-    
-    mov dx, msg_bytes
-    mov ah, 9
-    int 0x21
-    
-    mov bx, [file_handle]
-    mov ah, 0x3E
-    int 0x21
-    
-    mov dx, msg_success
-    mov ah, 9
-    int 0x21
+    mov si, msg_success
+    call print_string
     
     mov ax, 0x4C00
     int 0x21
 
 ; Error handlers
 .no_dpmi:
-    mov dx, msg_no_dpmi
+    mov si, msg_no_dpmi
     jmp .error
 
 .no_32bit:
-    mov dx, msg_no_32bit
+    mov si, msg_no_32bit
     jmp .error
 
 .alloc_fail:
-    mov dx, msg_alloc_fail
+    mov si, msg_alloc_fail
     jmp .error
 
 .pm_fail:
-    mov dx, msg_pm_fail
+    mov si, msg_pm_fail
     jmp .error
 
-.open_fail:
-    mov dx, msg_open_fail
+.ldt_fail:
+    mov si, msg_ldt_fail
     jmp .error
 
-.size_fail:
-    mov dx, msg_size_fail
+.setup_fail:
+    mov si, msg_setup_fail
     jmp .error
 
 .error:
-    mov ah, 9
-    int 0x21
+    call print_string
     mov ax, 0x4C01
     int 0x21
+
+; ============================================================================
+; Print routines using INT 10h (BIOS) - safe, won't corrupt ES
+; ============================================================================
+
+; Print null-terminated string at CS:SI
+print_string:
+    push ax
+    push bx
+    push si
+.loop:
+    cs lodsb                ; Load from CS:SI
+    or al, al
+    jz .done
+    mov ah, 0x0E            ; Teletype output
+    mov bx, 0x0007          ; Page 0, light gray
+    int 0x10
+    jmp .loop
+.done:
+    pop si
+    pop bx
+    pop ax
+    ret
+
+; Print single character in AL
+print_char:
+    push ax
+    push bx
+    mov ah, 0x0E
+    mov bx, 0x0007
+    int 0x10
+    pop bx
+    pop ax
+    ret
+
+; Print CR+LF
+print_crlf:
+    push ax
+    mov al, 13
+    call print_char
+    mov al, 10
+    call print_char
+    pop ax
+    ret
 
 ; Print 16-bit hex in AX
 print_hex16:
     push ax
     push cx
-    push dx
     
     mov cx, 4
 .hex_loop:
@@ -256,13 +298,10 @@ print_hex16:
     jbe .hex_digit
     add al, 7
 .hex_digit:
-    mov dl, al
-    mov ah, 2
-    int 0x21
+    call print_char
     pop ax
     loop .hex_loop
     
-    pop dx
     pop cx
     pop ax
     ret
@@ -286,10 +325,9 @@ print_dec16:
     jnz .div_loop
     
 .print_loop:
-    pop dx
-    add dl, '0'
-    mov ah, 2
-    int 0x21
+    pop ax
+    add al, '0'
+    call print_char
     dec bx
     jnz .print_loop
     
@@ -301,38 +339,40 @@ print_dec16:
 
 section .data
 
-msg_banner:     db "=== D32 Init Test ===", 13, 10, '$'
-msg_dpmi:       db "Detecting DPMI...", 13, 10, '$'
-msg_dpmi_ok:    db "  DPMI found", 13, 10, '$'
-msg_flags:      db "  Flags: ", '$'
-msg_para:       db "  Private paras: ", '$'
-msg_entry:      db "  Entry: ", '$'
-msg_crlf:       db 13, 10, '$'
-msg_alloc:      db "  Allocating private data...", 13, 10, '$'
-msg_got_seg:    db "  Got segment: ", '$'
-msg_no_priv:    db "  No private data needed", 13, 10, '$'
-msg_enter_pm:   db "Entering PM...", 13, 10, '$'
-msg_es_val:     db "  ES=", '$'
-msg_pm_ok:      db "  In 16-bit PM!", 13, 10, '$'
-msg_open:       db "Opening RUNTIME.BIN...", 13, 10, '$'
-msg_open_ok:    db "  File opened", 13, 10, '$'
-msg_size_ok:    db "  Size: ", '$'
-msg_bytes:      db " bytes", 13, 10, '$'
-msg_success:    db "=== TEST PASSED ===", 13, 10, '$'
+; Null-terminated strings (not '$'-terminated)
+msg_banner:     db "=== D32 Init Test ===", 13, 10, 0
+msg_dpmi:       db "Detecting DPMI...", 13, 10, 0
+msg_dpmi_ok:    db "  DPMI found", 13, 10, 0
+msg_flags:      db "  Flags: ", 0
+msg_para:       db "  Private paras: ", 0
+msg_entry:      db "  Entry: ", 0
+msg_alloc:      db "  Allocating private data...", 13, 10, 0
+msg_got_seg:    db "  Got segment: ", 0
+msg_no_priv:    db "  No private data needed", 13, 10, 0
+msg_enter_pm:   db "Entering PM...", 13, 10, 0
+msg_pm_ok:      db "  In 16-bit PM!", 13, 10, 0
+msg_alloc_ldt:  db "Allocating LDT descriptors...", 13, 10, 0
+msg_ldt_ok:     db "  Selectors: ", 0
+msg_setup_data: db "Setting up 32-bit data segment...", 13, 10, 0
+msg_data_ok:    db "  Data segment OK", 13, 10, 0
+msg_setup_code: db "Setting up 32-bit code segment...", 13, 10, 0
+msg_code_ok:    db "  Code segment OK", 13, 10, 0
+msg_success:    db "=== TEST PASSED ===", 13, 10, 0
 
-msg_no_dpmi:    db "ERROR: No DPMI host", 13, 10, '$'
-msg_no_32bit:   db "ERROR: No 32-bit DPMI", 13, 10, '$'
-msg_alloc_fail: db "ERROR: Memory alloc failed", 13, 10, '$'
-msg_pm_fail:    db "ERROR: PM entry failed", 13, 10, '$'
-msg_open_fail:  db "ERROR: Cannot open RUNTIME.BIN", 13, 10, '$'
-msg_size_fail:  db "ERROR: Cannot get file size", 13, 10, '$'
+msg_no_dpmi:    db "ERROR: No DPMI host", 13, 10, 0
+msg_no_32bit:   db "ERROR: No 32-bit DPMI", 13, 10, 0
+msg_alloc_fail: db "ERROR: Memory alloc failed", 13, 10, 0
+msg_pm_fail:    db "ERROR: PM entry failed", 13, 10, 0
+msg_ldt_fail:   db "ERROR: LDT allocation failed", 13, 10, 0
+msg_setup_fail: db "ERROR: Segment setup failed", 13, 10, 0
 
-runtime_file:   db "RUNTIME.BIN", 0
+section .bss
 
-dpmi_flags:     dw 0
-dpmi_para:      dw 0
-dpmi_entry:     dd 0
-private_seg:    dw 0
-saved_es:       dw 0
-file_handle:    dw 0
-file_size:      dd 0
+dpmi_flags:     resw 1
+dpmi_para:      resw 1
+dpmi_entry:     resd 1
+private_seg:    resw 1
+pm_code_sel:    resw 1
+pm_data_sel:    resw 1
+
+program_end:
