@@ -180,9 +180,10 @@ $(BUILD_DIR)/mathlib.o: $(EXAMPLES_DIR)/mathlib.c | $(BUILD_DIR)
 $(BUILD_DIR)/mathlib.d32: $(BUILD_DIR)/mathlib.o $(BUILD_DIR)/d32pack
 	$(BUILD_DIR)/d32pack $< -o $@ -l
 
-# Real mode caller that uses the D32 bridge
-$(BUILD_DIR)/caller.com: $(EXAMPLES_DIR)/caller.asm | $(BUILD_DIR)
-	$(NASM) -f bin -o $@ $<
+# Real mode caller that uses the D32 library bridge
+# Includes d32lib.asm directly for standalone COM file
+$(BUILD_DIR)/caller.com: $(EXAMPLES_DIR)/caller.asm $(RT_DIR)/d32lib.asm | $(BUILD_DIR)
+	$(NASM) -f bin -I$(RT_DIR)/ -I$(INCLUDE_DIR)/ -o $@ $<
 
 # INT D3h ping test
 $(BUILD_DIR)/testint.com: $(EXAMPLES_DIR)/testint.asm | $(BUILD_DIR)
@@ -267,9 +268,9 @@ test-bridge: all $(BUILD_DIR)/vdump.com
 test-bridge-visible: all $(BUILD_DIR)/vdump.com
 	python3 dosbox/test.py --bridge --visible
 
-# Library mode testing
-test-lib: all $(BUILD_DIR)/test_init.com $(BUILD_DIR)/vdump.com
-	python3 dosbox/test.py --lib-test test_init.com
+# Library mode testing (caller.com + mathlib.d32)
+test-lib: all $(BUILD_DIR)/vdump.com
+	python3 dosbox/test.py --lib-test
 
-test-lib-visible: all $(BUILD_DIR)/test_init.com $(BUILD_DIR)/vdump.com
-	python3 dosbox/test.py --lib-test test_init.com --visible
+test-lib-visible: all $(BUILD_DIR)/vdump.com
+	python3 dosbox/test.py --lib-test --visible

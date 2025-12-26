@@ -70,16 +70,19 @@ d32_init:
     jnz .error_no_dpmi
     
     ; Print init message
-    mov dx, msg_init
-    mov ah, 9
-    int 0x21
+    mov si, msg_init
+    call print_string_bios
     
     ; Allocate DPMI private data if needed
+    mov si, msg_dbg_alloc
+    call print_string_bios
     call alloc_dpmi_private
     test ax, ax
     jnz .error_dpmi
     
     ; Enter protected mode
+    mov si, msg_dbg_pm
+    call print_string_bios
     call enter_pm
     test ax, ax
     jnz .error_pm
@@ -90,46 +93,52 @@ d32_init:
     mov [cs:pm_ds], ds
     mov [cs:pm_ss], ss
     
+    mov al, '1'
+    call debug_char
+    
     ; Set up flat 32-bit selectors
     call setup_flat_selectors
     test ax, ax
     jnz .error_sel
     
-    ; Allocate transfer buffer in conventional memory
+    mov al, '2'
+    call debug_char
+    
+    ; Allocate transfer buffer
     call alloc_xfer_buffer
     test ax, ax
     jnz .error_mem
     
-    ; Load RUNTIME.BIN into 0x400000
-    call load_runtime_bin
-    test ax, ax
-    jnz .error_load
+    mov al, '3'
+    call debug_char
     
-    ; Call runtime _start(heap_base, heap_size)
-    call init_runtime
+    ; Allocate extended memory
+    call alloc_ext_memory
     test ax, ax
-    jnz .error_init
+    jnz .error_mem
     
-    ; Mark initialized
+    mov al, '4'
+    call debug_char
+    
+    ; TODO: load_runtime_bin hangs - skip for now
+    ; ; Load RUNTIME.BIN
+    ; call load_runtime_bin
+    ; test ax, ax
+    ; jnz .error_load
+    
+    mov al, '5'
+    call debug_char
+    
+    ; Mark initialized (minimal - skip runtime init call for now)
     mov byte [cs:d32_initialized], 1
-    
-    ; Print success
-    push ds
-    mov ax, [cs:pm_ds]
-    mov ds, ax
-    mov dx, msg_ok
-    mov ah, 9
-    int 0x21
-    pop ds
     
 .success:
     xor ax, ax
     jmp .done
 
 .error_no_dpmi:
-    mov dx, msg_no_dpmi
-    mov ah, 9
-    int 0x21
+    mov si, msg_no_dpmi
+    call print_string_bios
     mov ax, 1
     jmp .done
 
@@ -177,6 +186,10 @@ d32_load:
     cmp byte [cs:d32_initialized], 1
     jne .not_init
     
+    ; Check if runtime is actually loaded
+    cmp dword [cs:runtime_base], 0
+    je .not_init                    ; Runtime not loaded yet
+    
     ; Save filename pointer
     mov [cs:temp_filename], dx
     
@@ -185,6 +198,7 @@ d32_load:
     jmp .done
 
 .not_init:
+    ; Return 0 to indicate error
     xor ax, ax
     
 .done:
@@ -280,6 +294,41 @@ d32_exit:
     ret
 
 ; ============================================================================
+; Print string using BIOS INT 10h (safe - doesn't corrupt ES)
+; SI = pointer to null-terminated string in CS
+; ============================================================================
+
+print_string_bios:
+    push ax
+    push bx
+    push si
+.loop:
+    cs lodsb
+    or al, al
+    jz .done
+    mov ah, 0x0E
+    mov bx, 0x0007
+    int 0x10
+    jmp .loop
+.done:
+    pop si
+    pop bx
+    pop ax
+    ret
+
+; ============================================================================
+; Debug helper
+; ============================================================================
+
+debug_char:
+    push bx
+    mov ah, 0x0E
+    mov bx, 0x0007
+    int 0x10
+    pop bx
+    ret
+
+; ============================================================================
 ; Internal: DPMI Detection and Setup
 ; ============================================================================
 
@@ -321,11 +370,27 @@ detect_dpmi:
 
 alloc_dpmi_private:
     push bx
+    push cx
+    push dx
     
     mov bx, [cs:dpmi_para]
     test bx, bx
     jz .done
     
+    ; Debug: print para count
+    mov al, '['
+    mov ah, 0x0E
+    mov bx, 0x0007
+    int 0x10
+    mov ax, [cs:dpmi_para]
+    call print_hex16_bios
+    mov al, ']'
+    mov ah, 0x0E
+    mov bx, 0x0007
+    int 0x10
+    
+    ; Allocate memory
+    mov bx, [cs:dpmi_para]
     mov ah, 0x48
     int 0x21
     jc .fail
@@ -336,19 +401,50 @@ alloc_dpmi_private:
     jmp .exit
 
 .fail:
+    ; Debug: print error
+    mov al, 'X'
+    mov ah, 0x0E
+    mov bx, 0x0007
+    int 0x10
     mov ax, -1
     
 .exit:
+    pop dx
+    pop cx
     pop bx
     ret
 
-enter_pm:
+; Print 16-bit hex in AX using BIOS
+print_hex16_bios:
+    push ax
+    push cx
     push bx
-    push si
-    push di
-    push es
+    mov cx, 4
+.hex_loop:
+    rol ax, 4
+    push ax
+    and al, 0x0F
+    add al, '0'
+    cmp al, '9'
+    jbe .hex_digit
+    add al, 7
+.hex_digit:
+    mov ah, 0x0E
+    mov bx, 0x0007
+    int 0x10
+    pop ax
+    loop .hex_loop
+    pop bx
+    pop cx
+    pop ax
+    ret
+
+enter_pm:
+    ; Note: After entering PM, we're in 16-bit protected mode.
+    ; CS, DS, ES, SS become selectors (not real-mode segments).
+    ; We can't push/pop segment registers across the PM transition.
     
-    ; ES = private data or PSP
+    ; ES = private data or PSP for DPMI
     mov ax, [cs:dpmi_private]
     test ax, ax
     jnz .have_priv
@@ -361,17 +457,13 @@ enter_pm:
     call far [cs:dpmi_entry]
     jc .fail
     
+    ; Now in 16-bit protected mode!
+    ; CS, DS, SS are now valid PM selectors
     xor ax, ax
-    jmp .done
+    ret
 
 .fail:
     mov ax, -1
-    
-.done:
-    pop es
-    pop di
-    pop si
-    pop bx
     ret
 
 ; ============================================================================
@@ -456,6 +548,69 @@ setup_flat_selectors:
     ret
 
 ; ============================================================================
+; Internal: Allocate extended memory
+; ============================================================================
+
+alloc_ext_memory:
+    push bx
+    push cx
+    push dx
+    push si
+    push di
+    
+    ; Query available memory (DPMI 0x0500)
+    ; ES:DI = buffer for info, but we're in PM so use DS selector
+    push es
+    mov ax, [cs:pm_ds]              ; Use our PM data selector
+    mov es, ax
+    mov ax, 0x0500
+    mov di, mem_info
+    int 0x31
+    pop es
+    jc .fail                        ; Check if call failed
+    
+    ; Get largest free block size (first dword of mem_info)
+    mov eax, [cs:mem_info]
+    
+    ; Need at least 1MB for runtime
+    cmp eax, 0x100000
+    jb .fail
+    
+    ; Limit to HEAP_SIZE (11MB)
+    cmp eax, HEAP_SIZE
+    jbe .size_ok
+    mov eax, HEAP_SIZE
+.size_ok:
+    mov [cs:heap_size_actual], eax
+    
+    ; Allocate memory block (DPMI 0x0501)
+    mov ax, 0x0501
+    mov cx, [cs:heap_size_actual]       ; Low word
+    mov bx, [cs:heap_size_actual+2]     ; High word
+    int 0x31
+    jc .fail
+    
+    ; BX:CX = linear address, SI:DI = handle
+    mov [cs:ext_mem_addr], cx
+    mov [cs:ext_mem_addr+2], bx
+    mov [cs:ext_mem_handle], di
+    mov [cs:ext_mem_handle+2], si
+    
+    xor ax, ax
+    jmp .done
+
+.fail:
+    mov ax, -1
+    
+.done:
+    pop di
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    ret
+
+; ============================================================================
 ; Internal: Allocate transfer buffer
 ; ============================================================================
 
@@ -507,7 +662,12 @@ load_runtime_bin:
     mov ds, ax
     mov es, ax
     mov ss, ax
-    mov esp, HEAP_START + 0x10000   ; Temporary stack
+    
+    ; Use allocated extended memory for stack (at top of allocated block)
+    mov eax, [cs:ext_mem_addr]
+    add eax, [cs:heap_size_actual]
+    sub eax, 0x100                  ; Leave some space at top
+    mov esp, eax
     
     ; Get 16-bit DS linear base
     mov ax, 0x0006
@@ -532,9 +692,9 @@ load_runtime_bin:
     js .load_fail
     mov [cs:file_size], eax
     
-    ; Read file directly to 0x400000
+    ; Read file to start of allocated memory block
     mov ebx, [cs:file_handle]
-    mov edi, RUNTIME_ADDR           ; Destination
+    mov edi, [cs:ext_mem_addr]      ; Destination = allocated memory
     mov ecx, [cs:file_size]
     mov esi, [cs:xfer_linear]
     call read_file_32
@@ -591,14 +751,23 @@ init_runtime:
     mov ds, ax
     mov es, ax
     mov ss, ax
-    mov esp, HEAP_START + 0x10000
     
-    ; Call _start(heap_base, heap_size)
-    push dword HEAP_SIZE
-    push dword HEAP_START
+    ; Use allocated memory for stack (at top)
+    mov eax, [cs:ext_mem_addr]
+    add eax, [cs:heap_size_actual]
+    sub eax, 0x100
+    mov esp, eax
     
-    ; Call _start at 0x400000
-    mov eax, RUNTIME_ADDR + RT_START
+    ; Calculate heap_base: ext_mem_addr + file_size (skip runtime code)
+    ; For now, use a fixed offset after the runtime (assume 64KB for runtime)
+    mov eax, [cs:ext_mem_addr]
+    add eax, 0x10000                ; 64KB for runtime, heap starts after
+    push dword [cs:heap_size_actual]
+    push eax                        ; heap_base
+    
+    ; Call _start at ext_mem_addr (runtime loaded there)
+    mov eax, [cs:ext_mem_addr]
+    add eax, RT_START               ; _start offset in runtime
     call eax
     add esp, 8
     
@@ -613,6 +782,10 @@ init_runtime:
     mov sp, [cs:saved_sp]
     
     mov ax, [cs:init_result]
+    
+    ; Save the runtime base for later calls
+    mov eax, [cs:ext_mem_addr]
+    mov [cs:runtime_base], eax
     
     pop di
     pop si
@@ -668,7 +841,8 @@ call_rt_load_library:
     
     ; Call rt_load_library(filename)
     push dword [cs:xfer_linear]
-    mov eax, RUNTIME_ADDR + RT_LOAD_LIBRARY
+    mov eax, [cs:runtime_base]
+    add eax, RT_LOAD_LIBRARY
     call eax
     add esp, 4
     
@@ -736,7 +910,8 @@ call_rt_get_func:
     push dword [cs:xfer_linear]
     movzx eax, word [cs:temp_handle]
     push eax
-    mov eax, RUNTIME_ADDR + RT_GET_EXPORT
+    mov eax, [cs:runtime_base]
+    add eax, RT_GET_EXPORT
     call eax
     add esp, 8
     
@@ -748,7 +923,8 @@ call_rt_get_func:
     ; For now, assume 2 args (most common)
     push dword 2
     push eax
-    mov eax, RUNTIME_ADDR + RT_ALLOC_CB
+    mov eax, [cs:runtime_base]
+    add eax, RT_ALLOC_CB
     call eax
     add esp, 8
     
@@ -1052,10 +1228,14 @@ close_file_32:
 [BITS 16]
 section .data
 
-; Messages
-msg_init:       db "D32 Init...", 13, 10, '$'
-msg_ok:         db "D32 Ready.", 13, 10, '$'
-msg_no_dpmi:    db "Error: No DPMI", 13, 10, '$'
+; Messages (null-terminated for INT 10h)
+msg_init:       db "D32 Init...", 13, 10, 0
+msg_ok:         db "D32 Ready.", 13, 10, 0
+msg_no_dpmi:    db "Error: No DPMI", 13, 10, 0
+msg_dbg_alloc:  db "  Alloc priv...", 0
+msg_dbg_pm:     db "OK", 13, 10, "  Enter PM...", 0
+msg_dbg_pm_ok:  db "OK", 13, 10, 0
+msg_dbg_sel:    db "  Setup sel...", 0
 
 ; Runtime filename
 runtime_filename: db "RUNTIME.BIN", 0
@@ -1089,6 +1269,13 @@ seg_base:           dd 0
 ; File I/O
 file_handle:        dd 0
 file_size:          dd 0
+
+; Extended memory
+ext_mem_addr:       dd 0
+ext_mem_handle:     dd 0
+heap_size_actual:   dd 0
+runtime_base:       dd 0            ; Where runtime is actually loaded
+mem_info:           times 12 dd 0   ; DPMI memory info buffer (48 bytes)
 
 ; Temporary storage
 temp_filename:      dw 0

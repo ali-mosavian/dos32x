@@ -27,13 +27,99 @@ from dataclasses import dataclass
 if TYPE_CHECKING:
     pass
 
+
+def parse_video_buffer(raw_data: bytes) -> str:
+    """Parse DOS video buffer dump to readable text.
+    
+    The video buffer dump from vdump.com is:
+    - 25 lines of 80 characters each
+    - Each line ends with CR+LF (0x0D 0x0A)
+    - Total: 82 bytes per line × 25 lines = 2050 bytes
+    
+    Returns cleaned, readable text with:
+    - DOS box-drawing characters converted to ASCII approximations
+    - Trailing whitespace stripped per line
+    - Empty/blank lines collapsed
+    """
+    # Box drawing character mapping (CP437 to ASCII)
+    box_chars = {
+        0xC4: '-',   # ─ horizontal line
+        0xB3: '|',   # │ vertical line
+        0xDA: '+',   # ┌ top-left corner
+        0xBF: '+',   # ┐ top-right corner
+        0xC0: '+',   # └ bottom-left corner
+        0xD9: '+',   # ┘ bottom-right corner
+        0xC3: '+',   # ├ left tee
+        0xB4: '+',   # ┤ right tee
+        0xC2: '+',   # ┬ top tee
+        0xC1: '+',   # ┴ bottom tee
+        0xC5: '+',   # ┼ cross
+        0xCD: '=',   # ═ double horizontal
+        0xBA: '|',   # ║ double vertical
+        0xC9: '+',   # ╔ double top-left
+        0xBB: '+',   # ╗ double top-right
+        0xC8: '+',   # ╚ double bottom-left
+        0xBC: '+',   # ╝ double bottom-right
+        0xCC: '+',   # ╠ double left tee
+        0xB9: '+',   # ╣ double right tee
+        0xCB: '+',   # ╦ double top tee
+        0xCA: '+',   # ╩ double bottom tee
+        0xCE: '+',   # ╬ double cross
+        0xB0: '.',   # ░ light shade
+        0xB1: '#',   # ▒ medium shade
+        0xB2: '#',   # ▓ dark shade
+        0xDB: '#',   # █ full block
+    }
+    
+    lines = []
+    # Split by CRLF or just LF
+    raw_lines = raw_data.replace(b'\r\n', b'\n').split(b'\n')
+    
+    for raw_line in raw_lines:
+        # Convert bytes to string, handling box chars
+        chars = []
+        for b in raw_line:
+            if b in box_chars:
+                chars.append(box_chars[b])
+            elif 32 <= b < 127:
+                chars.append(chr(b))
+            elif b == 0:
+                chars.append(' ')  # Null -> space
+            else:
+                chars.append(' ')  # Other non-printable -> space
+        
+        line = ''.join(chars).rstrip()
+        lines.append(line)
+    
+    # Remove trailing empty lines
+    while lines and not lines[-1].strip():
+        lines.pop()
+    
+    # Remove leading empty lines (except first few which may be DOSBox startup)
+    # Keep lines that have actual content
+    result_lines = []
+    found_content = False
+    for line in lines:
+        stripped = line.strip()
+        # Skip lines that are only box-drawing characters
+        if stripped and not all(c in '+-=|#.' for c in stripped):
+            found_content = True
+        if found_content or stripped:
+            result_lines.append(line)
+    
+    return '\n'.join(result_lines)
+
+
 # DOSBox executable path (macOS)
 DOSBOX_PATH = Path("/Applications/dosbox.app/Contents/MacOS/DOSBox")
 
 # Alternative paths to check
 DOSBOX_ALTERNATIVES = [
+    Path("/Applications/dosbox.app/Contents/MacOS/DOSBox"),
     Path("/opt/homebrew/bin/dosbox"),
+    Path("/opt/homebrew/bin/dosbox-x"),
     Path("/usr/local/bin/dosbox"),
+    Path("/usr/local/bin/dosbox-x"),
     Path("/usr/bin/dosbox"),
 ]
 
@@ -392,7 +478,7 @@ def run_d32_program(
     # Read video buffer capture if available
     screen_file = output_dir / "SCREEN.TXT"
     if screen_file.exists():
-        screen_content = screen_file.read_text(encoding="latin-1", errors="replace")
+        screen_content = parse_video_buffer(screen_file.read_bytes())
         output_content += "\n\n=== VIDEO BUFFER CAPTURE ===\n" + screen_content
 
     # Parse exit code from output
@@ -590,12 +676,7 @@ def run_init_test(
 
     screen_content = ""
     if screen_file.exists():
-        screen_content = screen_file.read_text(
-            encoding="latin-1", errors="replace"
-        )
-        screen_content = "\n".join(
-            line.rstrip() for line in screen_content.splitlines()
-        )
+        screen_content = parse_video_buffer(screen_file.read_bytes())
 
     # Include screen content in output
     if screen_content:
@@ -610,6 +691,210 @@ def run_init_test(
     # Check for success
     success_indicators = ["TEST PASSED", "D32 Ready", "In 16-bit PM"]
     success = any(ind in output_content for ind in success_indicators)
+
+    return TestResult(
+        success=success,
+        output=output_content,
+        exit_code=exit_code,
+        duration_ms=duration,
+    )
+
+
+def generate_lib_test_batch(pause_at_end: bool = False) -> str:
+    """Generate DOS batch file to test library bridge (caller.com + mathlib.d32)."""
+    pause_cmd = "PAUSE" if pause_at_end else ""
+    return f"""@ECHO OFF
+D:
+CD D:\\
+
+REM Clear old output
+IF EXIST D:\\OUTPUT.TXT DEL D:\\OUTPUT.TXT
+IF EXIST D:\\SCREEN.TXT DEL D:\\SCREEN.TXT
+
+REM Set up DPMI (permanent mode)
+ECHO Library Test > D:\\OUTPUT.TXT
+ECHO Loading DPMI host...
+ECHO Loading DPMI host... >> D:\\OUTPUT.TXT
+D:\\CWSDPMI.EXE -p
+
+ECHO Running caller.com...
+ECHO Running caller.com... >> D:\\OUTPUT.TXT
+D:\\CALLER.COM
+ECHO caller returned: %ERRORLEVEL% >> D:\\OUTPUT.TXT
+
+REM Capture video buffer
+IF EXIST D:\\VDUMP.COM D:\\VDUMP.COM
+
+{pause_cmd}
+EXIT
+"""
+
+
+def run_lib_test(
+    timeout: int = 30,
+    output_dir: Path | None = None,
+    headless: bool = True,
+) -> TestResult:
+    """
+    Test the library bridge (caller.com loads mathlib.d32 and calls functions).
+
+    Returns:
+        TestResult with output and status
+    """
+    dosbox_exe = find_dosbox()
+    if not dosbox_exe:
+        return TestResult(
+            success=False,
+            output="DOSBox not found. Please install DOSBox.",
+            exit_code=None,
+            duration_ms=0,
+        )
+
+    if not ensure_cwsdpmi():
+        return TestResult(
+            success=False,
+            output="CWSDPMI.EXE not available",
+            exit_code=None,
+            duration_ms=0,
+        )
+
+    # Check for required files
+    caller = BUILD_DIR / "caller.com"
+    if not caller.exists():
+        return TestResult(
+            success=False,
+            output=f"caller.com not found at {caller}",
+            exit_code=None,
+            duration_ms=0,
+        )
+
+    runtime_bin = BUILD_DIR / "RUNTIME.BIN"
+    if not runtime_bin.exists():
+        return TestResult(
+            success=False,
+            output=f"RUNTIME.BIN not found at {runtime_bin}",
+            exit_code=None,
+            duration_ms=0,
+        )
+
+    mathlib = BUILD_DIR / "mathlib.d32"
+    if not mathlib.exists():
+        return TestResult(
+            success=False,
+            output=f"mathlib.d32 not found at {mathlib}",
+            exit_code=None,
+            duration_ms=0,
+        )
+
+    # Create output directory
+    if output_dir:
+        output_dir = Path(output_dir)
+    else:
+        output_dir = (
+            OUTPUTS_DIR
+            / f"lib_test_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        )
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    # Copy files
+    import shutil
+
+    shutil.copy(DOSBOX_CONF, output_dir / "dosbox.conf")
+    shutil.copy(DOSBOX_DIR / "CWSDPMI.EXE", output_dir / "CWSDPMI.EXE")
+    shutil.copy(caller, output_dir / "CALLER.COM")
+    shutil.copy(runtime_bin, output_dir / "RUNTIME.BIN")
+    shutil.copy(mathlib, output_dir / "MATHLIB.D32")
+
+    # Copy vdump if available
+    vdump = DOSBOX_DIR / "VDUMP.COM"
+    if not vdump.exists():
+        vdump = BUILD_DIR / "vdump.com"
+    if vdump.exists():
+        shutil.copy(vdump, output_dir / "VDUMP.COM")
+
+    # Generate batch file
+    batch_content = generate_lib_test_batch(pause_at_end=not headless)
+    batch_file = output_dir / "RUN.BAT"
+    batch_file.write_text(batch_content, encoding="ascii")
+
+    # Build DOSBox command
+    work_abs = output_dir.resolve()
+    conf_abs = DOSBOX_CONF.resolve()
+
+    dosbox_cmd = [str(dosbox_exe), "-conf", str(conf_abs)]
+    if headless:
+        dosbox_cmd.append("-exit")
+
+    dosbox_cmd.extend([
+        "-c", f"MOUNT D {work_abs}",
+        "-c", "D:",
+        "-c", "D:\\RUN.BAT",
+    ])
+
+    env = os.environ.copy()
+    if headless:
+        env["SDL_VIDEODRIVER"] = "dummy"
+    else:
+        env.pop("SDL_VIDEODRIVER", None)
+
+    effective_timeout = timeout if headless else 300
+    start_time = datetime.now()
+    try:
+        result = subprocess.run(
+            dosbox_cmd,
+            capture_output=True,
+            text=True,
+            timeout=effective_timeout,
+            cwd=str(DOSBOX_DIR),
+            env=env,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        duration = int((datetime.now() - start_time).total_seconds() * 1000)
+        return TestResult(
+            success=False,
+            output="DOSBox timed out",
+            exit_code=None,
+            duration_ms=duration,
+        )
+
+    duration = int((datetime.now() - start_time).total_seconds() * 1000)
+
+    # Read output
+    output_file = output_dir / "OUTPUT.TXT"
+    screen_file = output_dir / "SCREEN.TXT"
+
+    output_content = ""
+    if output_file.exists():
+        output_content = output_file.read_text(
+            encoding="latin-1", errors="replace"
+        )
+
+    screen_content = ""
+    if screen_file.exists():
+        screen_content = parse_video_buffer(screen_file.read_bytes())
+
+    # Include screen content in output
+    if screen_content:
+        output_content += "\n\n=== VIDEO BUFFER ===\n" + screen_content
+
+    # Parse exit code
+    exit_code = None
+    match = re.search(r"caller returned: (\d+)", output_content)
+    if match:
+        exit_code = int(match.group(1))
+
+    # Check for success - look for correct results
+    success_indicators = [
+        "Result: 35",  # add(10, 25) = 35
+        "Result: 56",  # multiply(7, 8) = 56
+        "Correct!",
+        "Done.",
+    ]
+    # Need at least the correct results
+    has_add_result = "Result: 35" in output_content
+    has_mul_result = "Result: 56" in output_content
+    success = has_add_result and has_mul_result
 
     return TestResult(
         success=success,
@@ -738,7 +1023,7 @@ def run_tsr_test(
 
     screen_file = output_dir / "SCREEN.TXT"
     if screen_file.exists():
-        screen_content = screen_file.read_text(encoding="latin-1", errors="replace")
+        screen_content = parse_video_buffer(screen_file.read_bytes())
         output_content += "\n\n=== VIDEO BUFFER CAPTURE ===\n" + screen_content
 
     # Check for TSR success indicators
@@ -898,7 +1183,7 @@ def run_bridge_test(
 
     screen_file = output_dir / "SCREEN.TXT"
     if screen_file.exists():
-        screen_content = screen_file.read_text(encoding="latin-1", errors="replace")
+        screen_content = parse_video_buffer(screen_file.read_bytes())
         output_content += "\n\n=== VIDEO BUFFER CAPTURE ===\n" + screen_content
 
     # Check for success indicators
@@ -976,6 +1261,11 @@ def main() -> int:
         "--init-test",
         action="store_true",
         help="Test new d32 init (test_init.com with RUNTIME.BIN)",
+    )
+    parser.add_argument(
+        "--lib-test",
+        action="store_true",
+        help="Test library bridge (caller.com + RUNTIME.BIN + mathlib.d32)",
     )
 
     args = parser.parse_args()
@@ -1063,6 +1353,29 @@ def main() -> int:
             return 0
         else:
             print(f"✗ Init test failed ({result.duration_ms}ms)")
+            return 1
+
+    # Library test mode (new architecture with caller.com)
+    if args.lib_test:
+        print("Testing library bridge (caller.com + mathlib.d32)...")
+        if args.visible:
+            print("(Running with visible DOSBox window - close window when done)")
+        print("-" * 40)
+
+        result = run_lib_test(
+            timeout=args.timeout,
+            output_dir=args.output_dir,
+            headless=not args.visible,
+        )
+
+        print(result.output)
+        print("-" * 40)
+
+        if result.success:
+            print(f"✓ Library test passed ({result.duration_ms}ms)")
+            return 0
+        else:
+            print(f"✗ Library test failed ({result.duration_ms}ms)")
             return 1
 
     # Bridge test mode
