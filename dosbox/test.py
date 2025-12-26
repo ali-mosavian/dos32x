@@ -111,15 +111,15 @@ def parse_video_buffer(raw_data: bytes) -> str:
 
 
 # DOSBox executable path (macOS)
-DOSBOX_PATH = Path("/Applications/dosbox.app/Contents/MacOS/DOSBox")
+DOSBOX_PATH = Path("/opt/homebrew/bin/dosbox-x")
 
-# Alternative paths to check
+# Alternative paths to check - prefer DOSBox-X for better DPMI support
 DOSBOX_ALTERNATIVES = [
+    Path("/opt/homebrew/bin/dosbox-x"),
+    Path("/usr/local/bin/dosbox-x"),
     Path("/Applications/dosbox.app/Contents/MacOS/DOSBox"),
     Path("/opt/homebrew/bin/dosbox"),
-    Path("/opt/homebrew/bin/dosbox-x"),
     Path("/usr/local/bin/dosbox"),
-    Path("/usr/local/bin/dosbox-x"),
     Path("/usr/bin/dosbox"),
 ]
 

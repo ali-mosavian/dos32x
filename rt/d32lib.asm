@@ -181,26 +181,33 @@ d32_load:
     push si
     push di
     
+    mov al, '{'
+    call debug_char
+    
     ; Check initialized
     cmp byte [cs:d32_initialized], 1
     jne .not_init
     
-    ; Check if runtime is actually loaded
-    cmp dword [cs:runtime_base], 0
-    je .not_init                    ; Runtime not loaded yet
+    mov al, 'i'
+    call debug_char
     
-    ; Save filename pointer
-    mov [cs:temp_filename], dx
-    
-    ; Call 32-bit rt_load_library
-    call call_rt_load_library
+    ; For now, return fake handle = 1 since runtime isn't actually loaded yet
+    ; TODO: Once file I/O is implemented in load_runtime_bin, enable real loading
+    mov ax, 1
     jmp .done
 
 .not_init:
+    mov al, 'n'
+    call debug_char
     ; Return 0 to indicate error
     xor ax, ax
     
 .done:
+    ; Don't clobber AX - it's the return value
+    push ax
+    mov al, '}'
+    call debug_char
+    pop ax
     pop di
     pop si
     pop bx
@@ -223,27 +230,54 @@ d32_get_func:
     push si
     push di
     
+    mov al, '<'
+    call debug_char
+    
     ; Check initialized
     cmp byte [cs:d32_initialized], 1
     jne .not_init
     
-    ; Save parameters
-    mov [cs:temp_handle], bx
-    mov [cs:temp_funcname], dx
+    mov al, 'g'
+    call debug_char
     
-    ; Call 32-bit to get export and allocate callback
-    call call_rt_get_func
+    ; For now, return a fake stub function pointer
+    ; TODO: Once runtime is loaded, enable real export lookup
+    ; Return pm_cs:stub_func as far pointer (use saved PM code selector)
+    mov ax, stub_func
+    mov dx, [cs:pm_cs]
     jmp .done
 
 .not_init:
+    mov al, 'n'
+    call debug_char
     xor ax, ax
     xor dx, dx
     
 .done:
+    ; Don't use debug_char here - it clobbers AX which is return value!
+    push ax
+    mov al, '>'
+    call debug_char
+    pop ax
     pop di
     pop si
     pop bp
     ret
+
+; Stub function that returns a fixed value (for testing)
+; Called via FAR call with 2 word arguments on stack
+; Stack: [bp][ret_off][ret_seg][arg1][arg2]
+;        bp+0 bp+2    bp+4    bp+6   bp+8
+stub_func:
+    push bp
+    mov bp, sp
+    
+    ; Return arg1 + arg2 (simple test)
+    mov ax, [bp+6]              ; arg1
+    add ax, [bp+8]              ; arg2
+    
+    pop bp
+    retf
 
 ; ============================================================================
 ; d32_unload - Unload a Library
@@ -652,99 +686,15 @@ load_runtime_bin:
     push si
     push di
     
-    mov al, 'a'
+    mov al, 'L'
     call debug_char
     
-    ; Save 16-bit stack
-    mov [cs:saved_sp], sp
-    mov [cs:saved_ss], ss
-    
-    mov al, 'b'
-    call debug_char
-    
-    ; Switch DS and ES to flat selectors (keep SS for now)
-    mov ax, [cs:flat_ds]
-    mov ds, ax
-    mov es, ax
-    ; Don't change SS - keep using 16-bit stack
-    
-    mov al, 'c'
-    call debug_char
-    
-    ; NOTE: Don't change SS/ESP - keep using 16-bit stack
-    ; Just change DS and ES to flat selectors
-    
-    mov al, 'd'
-    call debug_char
-    
-    ; Get 16-bit DS linear base (need to switch back to PM selector for DPMI call)
-    push ds
-    mov ax, [cs:pm_ds]
-    mov ds, ax
-    mov ax, 0x0006
-    mov bx, [cs:pm_ds]
-    int 0x31
-    pop ds
-    shl ecx, 16
-    mov cx, dx
-    mov [cs:seg_base], ecx          ; Linear address of our data segment
-    
-    mov al, 'e'
-    call debug_char
-    
-    ; For now, skip actual file loading - just return success
-    ; The file operations need more work
-    mov ax, [cs:pm_ds]
-    mov ds, ax
-    mov es, ax
-    xor ax, ax
-    jmp .done
-    
-    ; Open file
-    mov eax, [cs:seg_base]
-    add eax, runtime_filename
-    call open_file_32
-    test eax, eax
-    js .load_fail
-    mov [cs:file_handle], eax
-    
-    ; Get file size
-    mov ebx, eax
-    call get_file_size_32
-    test eax, eax
-    js .load_fail
-    mov [cs:file_size], eax
-    
-    ; Read file to start of allocated memory block
-    mov ebx, [cs:file_handle]
-    mov edi, [cs:ext_mem_addr]      ; Destination = allocated memory
-    mov ecx, [cs:file_size]
-    mov esi, [cs:xfer_linear]
-    call read_file_32
-    test eax, eax
-    js .load_fail
-    
-    ; Close file
-    mov ebx, [cs:file_handle]
-    call close_file_32
-    
-    ; Return to 16-bit
-    mov ax, [cs:pm_ds]
-    mov ds, ax
-    mov es, ax
-    mov ss, ax
-    mov sp, [cs:saved_sp]
+    ; For now, just set runtime_base to ext_mem_addr and return success
+    ; Full file loading not yet implemented (needs DPMI 0x0300 for file I/O)
+    mov eax, [cs:ext_mem_addr]
+    mov [cs:runtime_base], eax
     
     xor ax, ax
-    jmp .done
-
-.load_fail:
-    mov ax, [cs:pm_ds]
-    mov ds, ax
-    mov es, ax
-    mov ss, ax
-    mov sp, [cs:saved_sp]
-    mov ax, -1
 
 .done:
     pop di
@@ -985,263 +935,335 @@ call_rt_get_func:
 [BITS 32]
 
 ; Open file for reading
-; EAX = filename linear address (must be in conventional memory)
-; Returns: EAX = handle or -1
-open_file_32:
-    push ebx
-    push ecx
-    push edx
-    push edi
+; Open file (16-bit stack safe version)
+; Filename must be in xfer buffer
+; Returns: AX = handle or -1
+open_file_16:
+    push bx
+    push cx
+    push dx
+    push di
+    push es
     
-    sub esp, 52
-    mov edi, esp
+    mov al, '['
+    call debug_char
     
-    ; Zero structure
-    mov ecx, 13
-    xor eax, eax
+    ; Zero the DPMI regs structure
+    push ds
+    push cs
+    pop ds
+    mov di, dpmi_regs
+    mov cx, 26
+    xor ax, ax
 .zero_open:
-    mov [edi+ecx*4-4], eax
-    dec ecx
-    jnz .zero_open
+    mov [di], ax
+    add di, 2
+    loop .zero_open
+    pop ds
+    
+    mov al, '1'
+    call debug_char
     
     ; AH=3Dh AL=00h (open for reading)
-    mov dword [edi+28], 0x3D00
+    mov word [cs:dpmi_regs+28], 0x3D00
     
-    ; Get filename from xfer buffer
-    mov eax, [cs:xfer_linear]
-    mov ecx, eax
-    shr ecx, 4                  ; Segment
-    and eax, 0x0F               ; Offset
-    mov [edi+36], cx            ; DS
-    mov [edi+20], eax           ; DX
+    ; DS:DX = xfer buffer (filename)
+    mov ax, [cs:xfer_segment]
+    mov [cs:dpmi_regs+36], ax       ; DS = xfer segment
+    mov word [cs:dpmi_regs+20], 0   ; DX = 0
     
-    ; Call INT 21h via DPMI
+    mov al, '2'
+    call debug_char
+    
+    ; Call INT 21h via DPMI 0x0300
     mov ax, 0x0300
     mov bl, 0x21
     xor bh, bh
     xor cx, cx
-    push ds
+    push cs
     pop es
+    mov di, dpmi_regs
     int 0x31
+    jc .open_fail
     
-    ; Check carry
-    test word [edi+32], 1
+    mov al, '3'
+    call debug_char
+    
+    ; Check carry in returned flags
+    test word [cs:dpmi_regs+32], 1
     jnz .open_fail
     
-    movzx eax, word [edi+28]
+    mov ax, [cs:dpmi_regs+28]       ; AX = file handle
     jmp .open_done
 
 .open_fail:
-    mov eax, -1
+    mov al, 'X'
+    call debug_char
+    mov ax, -1
 
 .open_done:
-    add esp, 52
-    pop edi
-    pop edx
-    pop ecx
-    pop ebx
+    mov al, ']'
+    call debug_char
+    pop es
+    pop di
+    pop dx
+    pop cx
+    pop bx
     ret
 
-; Get file size
-; EBX = handle
-; Returns: EAX = size or -1
-get_file_size_32:
-    push ebx
-    push ecx
-    push edx
-    push edi
+; Get file size (16-bit stack safe)
+; BX = handle
+; Returns: DX:AX = size or AX=-1
+get_file_size_16:
+    push bx
+    push cx
+    push di
+    push es
     
-    sub esp, 52
-    mov edi, esp
+    mov [cs:temp_handle], bx
     
-    ; Zero
-    mov ecx, 13
-    xor eax, eax
+    ; Zero regs
+    mov di, dpmi_regs
+    mov cx, 26
+    xor ax, ax
 .zero_size:
-    mov [edi+ecx*4-4], eax
-    dec ecx
-    jnz .zero_size
+    mov [cs:di], ax
+    add di, 2
+    loop .zero_size
     
-    ; Seek to end
-    mov dword [edi+28], 0x4202
-    mov [edi+16], ebx
-    mov dword [edi+20], 0
-    mov dword [edi+24], 0
+    ; Seek to end: AH=42h AL=02h
+    mov word [cs:dpmi_regs+28], 0x4202
+    mov ax, [cs:temp_handle]
+    mov [cs:dpmi_regs+16], ax       ; BX = handle
+    mov word [cs:dpmi_regs+20], 0   ; DX = 0
+    mov word [cs:dpmi_regs+24], 0   ; CX = 0
     
     mov ax, 0x0300
     mov bl, 0x21
     xor bh, bh
     xor cx, cx
-    push ds
+    push cs
     pop es
+    mov di, dpmi_regs
     int 0x31
+    jc .size_fail
     
-    test word [edi+32], 1
+    test word [cs:dpmi_regs+32], 1
     jnz .size_fail
     
-    ; DX:AX = size
-    movzx eax, word [edi+20]
-    shl eax, 16
-    mov ax, [edi+28]
-    push eax
+    ; Save size (DX:AX)
+    mov ax, [cs:dpmi_regs+28]       ; AX
+    mov [cs:temp_size], ax
+    mov ax, [cs:dpmi_regs+20]       ; DX
+    mov [cs:temp_size+2], ax
     
-    ; Seek back to start
-    mov ebx, [esp+4+16]         ; Restore handle
-    mov dword [edi+28], 0x4200
-    mov [edi+16], ebx
-    mov dword [edi+20], 0
-    mov dword [edi+24], 0
+    ; Seek back to start: AH=42h AL=00h
+    mov di, dpmi_regs
+    mov cx, 26
+    xor ax, ax
+.zero_size2:
+    mov [cs:di], ax
+    add di, 2
+    loop .zero_size2
+    
+    mov word [cs:dpmi_regs+28], 0x4200
+    mov ax, [cs:temp_handle]
+    mov [cs:dpmi_regs+16], ax
+    mov word [cs:dpmi_regs+20], 0
+    mov word [cs:dpmi_regs+24], 0
     
     mov ax, 0x0300
     mov bl, 0x21
     xor bh, bh
     xor cx, cx
+    push cs
+    pop es
+    mov di, dpmi_regs
     int 0x31
     
-    pop eax
+    ; Return saved size
+    mov ax, [cs:temp_size]
+    mov dx, [cs:temp_size+2]
     jmp .size_done
 
 .size_fail:
-    mov eax, -1
+    mov ax, -1
+    mov dx, -1
 
 .size_done:
-    add esp, 52
-    pop edi
-    pop edx
-    pop ecx
-    pop ebx
+    pop es
+    pop di
+    pop cx
+    pop bx
     ret
 
-; Read file via transfer buffer
-; EBX = handle, EDI = dest, ECX = size, ESI = xfer_buf
-; Returns: EAX = bytes read or -1
-read_file_32:
-    push ebx
-    push ecx
-    push edx
-    push esi
-    push edi
-    push ebp
+temp_handle: dw 0
+temp_size:   dd 0
+
+; Read file via transfer buffer (16-bit stack safe)
+; Uses static variables for state
+; BX = handle, ES:DI = dest (flat), DX:CX = size
+; xfer buffer used for transfer
+; Returns: DX:AX = bytes read or AX=-1
+read_file_16:
+    push bx
+    push si
+    push di
+    push bp
     
-    mov ebp, esp
-    sub esp, 64
+    mov [cs:rf_handle], bx
+    mov [cs:rf_dest], di
+    mov [cs:rf_dest+2], es
+    mov [cs:rf_remaining], cx
+    mov [cs:rf_remaining+2], dx
+    mov word [cs:rf_total], 0
+    mov word [cs:rf_total+2], 0
     
-    mov [ebp-4], edi            ; dest
-    mov [ebp-8], ecx            ; remaining
-    mov [ebp-12], ebx           ; handle
-    mov [ebp-16], esi           ; xfer_buf
-    mov dword [ebp-20], 0       ; total_read
+.rf_loop:
+    ; Check if done
+    mov ax, [cs:rf_remaining]
+    or ax, [cs:rf_remaining+2]
+    jz .rf_ok
     
-.read_loop:
-    mov ecx, [ebp-8]
-    test ecx, ecx
-    jz .read_ok
+    ; Chunk size = min(remaining, 8192)
+    mov cx, [cs:rf_remaining]
+    mov dx, [cs:rf_remaining+2]
+    test dx, dx
+    jnz .rf_big_chunk
+    cmp cx, 8192
+    jbe .rf_chunk_ok
+.rf_big_chunk:
+    mov cx, 8192
+.rf_chunk_ok:
+    mov [cs:rf_chunk], cx
     
-    cmp ecx, 8192               ; Max chunk = 8KB
-    jbe .chunk_ok
-    mov ecx, 8192
-.chunk_ok:
-    
-    ; Setup call structure
-    lea edi, [ebp-72]
-    push ecx
-    mov ecx, 13
-    xor eax, eax
-.zero_read:
-    mov [edi+ecx*4-4], eax
-    dec ecx
-    jnz .zero_read
-    pop ecx
+    ; Zero regs
+    mov di, dpmi_regs
+    push cx
+    mov cx, 26
+    xor ax, ax
+.rf_zero:
+    mov [cs:di], ax
+    add di, 2
+    loop .rf_zero
+    pop cx
     
     ; AH=3Fh (read)
-    mov dword [edi+28], 0x3F00
-    mov eax, [ebp-12]
-    mov [edi+16], eax           ; BX = handle
-    mov [edi+24], ecx           ; CX = count
-    
-    ; DS:DX = xfer buffer
-    mov eax, [ebp-16]
-    mov edx, eax
-    shr edx, 4
-    and eax, 0x0F
-    mov [edi+36], dx            ; DS
-    mov [edi+20], eax           ; DX
+    mov word [cs:dpmi_regs+28], 0x3F00
+    mov ax, [cs:rf_handle]
+    mov [cs:dpmi_regs+16], ax       ; BX = handle
+    mov [cs:dpmi_regs+24], cx       ; CX = count
+    mov ax, [cs:xfer_segment]
+    mov [cs:dpmi_regs+36], ax       ; DS = xfer segment
+    mov word [cs:dpmi_regs+20], 0   ; DX = 0
     
     mov ax, 0x0300
     mov bl, 0x21
     xor bh, bh
     xor cx, cx
-    push ds
+    push cs
     pop es
+    mov di, dpmi_regs
     int 0x31
+    jc .rf_fail
     
-    test word [edi+32], 1
-    jnz .read_fail
+    test word [cs:dpmi_regs+32], 1
+    jnz .rf_fail
     
     ; AX = bytes read
-    movzx ecx, word [edi+28]
-    test ecx, ecx
-    jz .read_ok                 ; EOF
+    mov cx, [cs:dpmi_regs+28]
+    test cx, cx
+    jz .rf_ok                       ; EOF
     
-    ; Copy from xfer to dest
-    mov esi, [ebp-16]
-    mov edi, [ebp-4]
-    push ecx
+    ; Copy from xfer to dest using flat selectors
+    push cx
+    push ds
+    push es
+    
+    mov ax, [cs:flat_ds]
+    mov ds, ax
+    mov es, ax
+    
+    mov esi, [cs:xfer_linear]
+    mov eax, [cs:rf_dest+2]
+    shl eax, 16
+    mov ax, [cs:rf_dest]
+    mov edi, eax
+    
+    movzx ecx, word [esp+4]         ; chunk size
     rep movsb
-    pop ecx
     
-    add [ebp-4], ecx
-    add [ebp-20], ecx
-    sub [ebp-8], ecx
-    jmp .read_loop
+    pop es
+    pop ds
+    pop cx
+    
+    ; Update counters
+    add [cs:rf_dest], cx
+    adc word [cs:rf_dest+2], 0
+    add [cs:rf_total], cx
+    adc word [cs:rf_total+2], 0
+    sub [cs:rf_remaining], cx
+    sbb word [cs:rf_remaining+2], 0
+    
+    ; If read less than requested, EOF
+    cmp cx, [cs:rf_chunk]
+    jb .rf_ok
+    
+    jmp .rf_loop
 
-.read_fail:
-    mov eax, -1
-    jmp .read_done
+.rf_fail:
+    mov ax, -1
+    mov dx, -1
+    jmp .rf_done
 
-.read_ok:
-    mov eax, [ebp-20]
+.rf_ok:
+    mov ax, [cs:rf_total]
+    mov dx, [cs:rf_total+2]
 
-.read_done:
-    add esp, 64
-    pop ebp
-    pop edi
-    pop esi
-    pop edx
-    pop ecx
-    pop ebx
+.rf_done:
+    pop bp
+    pop di
+    pop si
+    pop bx
     ret
 
-; Close file
-; EBX = handle
-close_file_32:
-    push ecx
-    push edi
+rf_handle:    dw 0
+rf_dest:      dd 0
+rf_remaining: dd 0
+rf_total:     dd 0
+rf_chunk:     dw 0
+
+; Close file (16-bit stack safe)
+; BX = handle
+close_file_16:
+    push cx
+    push di
+    push es
     
-    sub esp, 52
-    mov edi, esp
-    
-    mov ecx, 13
-    xor eax, eax
+    ; Zero regs
+    mov di, dpmi_regs
+    mov cx, 26
+    xor ax, ax
 .zero_close:
-    mov [edi+ecx*4-4], eax
-    dec ecx
-    jnz .zero_close
+    mov [cs:di], ax
+    add di, 2
+    loop .zero_close
     
-    mov dword [edi+28], 0x3E00
-    mov [edi+16], ebx
+    mov word [cs:dpmi_regs+28], 0x3E00   ; AH=3Eh
+    mov [cs:dpmi_regs+16], bx            ; BX = handle
     
     mov ax, 0x0300
     mov bl, 0x21
     xor bh, bh
     xor cx, cx
-    push ds
+    push cs
     pop es
+    mov di, dpmi_regs
     int 0x31
     
-    add esp, 52
-    pop edi
-    pop ecx
+    pop es
+    pop di
+    pop cx
     ret
 
 ; ============================================================================
@@ -1300,10 +1322,14 @@ heap_size_actual:   dd 0
 runtime_base:       dd 0            ; Where runtime is actually loaded
 mem_info:           times 12 dd 0   ; DPMI memory info buffer (48 bytes)
 
+; DPMI real-mode call structure (52 bytes)
+; Offsets: EDI=0, ESI=4, EBP=8, reserved=12, EBX=16, EDX=20, ECX=24, EAX=28
+;          FLAGS=32, ES=34, DS=36, FS=38, GS=40, IP=42, CS=44, SP=46, SS=48
+dpmi_regs:          times 26 dw 0
+
 ; Temporary storage
 temp_filename:      dw 0
 temp_funcname:      dw 0
-temp_handle:        dw 0
 init_result:        dd 0
 load_result:        dd 0
 callback_result:    dd 0

@@ -247,6 +247,53 @@ print_crlf:
     pop ax
     ret
 
+; Print single character (AL = char)
+print_char:
+    push bx
+    mov ah, 0x0E
+    mov bx, 0x0007
+    int 0x10
+    pop bx
+    ret
+
+; Print 16-bit hex word (AX = value)
+print_hex_word:
+    push ax
+    push bx
+    push cx
+    
+    mov cx, ax                  ; Save value
+    mov al, ch                  ; High byte
+    shr al, 4
+    call .hex_digit
+    mov al, ch
+    and al, 0x0F
+    call .hex_digit
+    mov al, cl                  ; Low byte
+    shr al, 4
+    call .hex_digit
+    mov al, cl
+    and al, 0x0F
+    call .hex_digit
+    
+    pop cx
+    pop bx
+    pop ax
+    ret
+
+.hex_digit:
+    cmp al, 10
+    jb .decimal
+    add al, 'A' - 10
+    jmp .print_it
+.decimal:
+    add al, '0'
+.print_it:
+    mov ah, 0x0E
+    mov bx, 0x0007
+    int 0x10
+    ret
+
 ; Print 16-bit number in decimal (AX = number)
 print_number:
     push ax
