@@ -279,34 +279,97 @@ d32_load:
 ;
 ; Parameters:
 ;   BX = library handle
-;   DX = function name pointer (null-terminated)
+;   DX = function name pointer (null-terminated, in caller's DS)
 ;
 ; Returns: DX:AX = FAR pointer to callback, or 0:0 on error
+;          DX = segment, AX = offset
 ; ============================================================================
 
 d32_get_func:
     push bp
     mov bp, sp
+    push cx
     push si
     push di
+    push es
     
     DEBUG_PUTS msg_serial_getfunc
-    DEBUG_PUTC '<'
     
     ; Check initialized
     cmp byte [cs:d32_initialized], 1
     jne .not_init
     
-    DEBUG_PUTC 'g'
+    ; Save handle for later
+    mov [cs:temp_handle], bx
     
-    ; For now, return a fake stub function pointer
-    ; TODO: Once runtime is loaded, enable real export lookup
-    ; Return pm_cs:stub_func as far pointer (use saved PM code selector)
-    mov ax, stub_func
-    mov dx, [cs:pm_cs]
+    ; Copy function name to transfer buffer
+    ; Source: DS:DX (caller's data segment)
+    ; Dest: xfer_segment:0
+    mov si, dx                          ; SI = funcname offset
+    mov ax, [cs:xfer_segment]
+    mov es, ax
+    xor di, di                          ; DI = 0 (dest offset)
+    mov cx, 127                         ; Max name length
     
-    ; Serial: report the returned address
-    DEBUG_PUTS msg_serial_stub
+.copy_name:
+    lodsb                               ; Load from DS:SI
+    stosb                               ; Store to ES:DI
+    test al, al
+    jz .copy_done
+    loop .copy_name
+    xor al, al
+    stosb
+    
+.copy_done:
+    ; Call rt_get_export(handle, name)
+    mov dword [cs:call_desc.func_offset], RT_GET_EXPORT
+    mov dword [cs:call_desc.arg_count], 2
+    movzx eax, word [cs:temp_handle]
+    mov [cs:call_desc.args], eax        ; arg0 = handle
+    mov eax, [cs:xfer_linear]
+    mov [cs:call_desc.args + 4], eax    ; arg1 = name pointer
+    
+    call call_runtime_func
+    test ax, ax
+    jnz .call_failed
+    
+    ; Check if function was found
+    mov eax, [cs:call_desc.result]
+    test eax, eax
+    jz .func_not_found
+    
+    ; Save function address
+    mov [cs:temp_func_addr], eax
+    
+    DEBUG_PUTS msg_serial_export_found
+    DEBUG_HEX16 [cs:temp_func_addr + 2]
+    DEBUG_HEX16 [cs:temp_func_addr]
+    DEBUG_CRLF
+    
+    ; Call rt_alloc_callback(func_addr, arg_count)
+    ; Assume 2 args for now (most common for simple functions)
+    mov dword [cs:call_desc.func_offset], RT_ALLOC_CB
+    mov dword [cs:call_desc.arg_count], 2
+    mov eax, [cs:temp_func_addr]
+    mov [cs:call_desc.args], eax        ; arg0 = func_addr
+    mov dword [cs:call_desc.args + 4], 2 ; arg1 = 2 arguments
+    
+    call call_runtime_func
+    test ax, ax
+    jnz .cb_alloc_failed
+    
+    ; Get callback address
+    ; rt_alloc_callback returns packed SEG:OFF (seg in high 16, off in low 16)
+    mov eax, [cs:call_desc.result]
+    test eax, eax
+    jz .cb_alloc_failed
+    
+    ; Unpack: DX = segment (high 16), AX = offset (low 16)
+    mov edx, eax
+    shr edx, 16                         ; DX = segment
+    and eax, 0xFFFF                     ; AX = offset
+    
+    DEBUG_PUTS msg_serial_func_result
     DEBUG_HEX16 dx
     DEBUG_PUTC ':'
     DEBUG_HEX16 ax
@@ -315,14 +378,37 @@ d32_get_func:
     jmp .done
 
 .not_init:
-    DEBUG_PUTC 'n'
+    DEBUG_PUTS msg_serial_err
+    DEBUG_PUTS msg_not_init
+    xor ax, ax
+    xor dx, dx
+    jmp .done
+
+.func_not_found:
+    DEBUG_PUTS msg_serial_err
+    DEBUG_PUTS msg_func_not_found
+    xor ax, ax
+    xor dx, dx
+    jmp .done
+    
+.call_failed:
+    DEBUG_PUTS msg_serial_err
+    DEBUG_PUTS msg_call_fail
+    xor ax, ax
+    xor dx, dx
+    jmp .done
+
+.cb_alloc_failed:
+    DEBUG_PUTS msg_serial_err
+    DEBUG_PUTS msg_cb_alloc_fail
     xor ax, ax
     xor dx, dx
     
 .done:
-    DEBUG_PUTC '>'
+    pop es
     pop di
     pop si
+    pop cx
     pop bp
     ret
 
@@ -2108,6 +2194,7 @@ msg_not_init:           db "not initialized", 13, 10, 0
 msg_call_fail:          db "runtime call failed", 13, 10, 0
 msg_func_not_found:     db "function not found", 13, 10, 0
 msg_cb_alloc_fail:      db "callback alloc failed", 13, 10, 0
+msg_serial_export_found: db "[D32] Export found at ", 0
 
 ; Runtime loading messages
 msg_serial_load_rt:     db "[D32] Loading RUNTIME.BIN...", 13, 10, 0
@@ -2203,6 +2290,7 @@ temp_funcname:      dw 0
 init_result:        dd 0
 load_result:        dd 0
 callback_result:    dd 0
+temp_func_addr:     dd 0
 
 ; Call descriptor for call_runtime_func
 call_desc:
