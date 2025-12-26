@@ -67,7 +67,9 @@ typedef struct {
     uint16_t reloc_count;       /* Number of relocations */
     uint16_t export_count;      /* Number of exports */
     uint32_t export_offset;     /* Offset to export table */
-    uint32_t reserved2;         /* Reserved for future use */
+    uint16_t import_count;      /* Number of imports (unresolved symbols) */
+    uint16_t reserved;          /* Padding */
+    uint32_t import_offset;     /* Offset to import table */
 } d32_header_t;
 
 /*
@@ -76,17 +78,19 @@ typedef struct {
  * +--------+--------+--------+--------+
  * |           offset                  |  Offset from section start
  * +--------+--------+--------+--------+
- * |  type  | section|    reserved     |  Type and target section
+ * |  type  | section| target |reserved|  Type and sections
  * +--------+--------+--------+--------+
  * 
- * section: 0 = code, 1 = data
+ * section: where to patch (0=code, 1=data)
+ * target:  what the value references (0=code, 1=data, 2=bss)
  */
 
 typedef struct {
     uint32_t offset;            /* Offset within section to patch */
     uint8_t  type;              /* Relocation type (D32_R_*) */
-    uint8_t  section;           /* Target section (0=code, 1=data) */
-    uint16_t reserved;          /* Padding/reserved */
+    uint8_t  section;           /* Patch section (0=code, 1=data) */
+    uint8_t  target;            /* Target section (0=code, 1=data, 2=bss) */
+    uint8_t  reserved;          /* Padding */
 } d32_reloc_t;
 
 /*
@@ -106,6 +110,25 @@ typedef struct {
     uint32_t namelen;           /* Length of name including null */
     /* char name[] follows */
 } d32_export_t;
+
+/*
+ * Import Entry (variable size)
+ * 
+ * For unresolved symbols that should be provided by the runtime.
+ * Each import has associated relocations that need patching.
+ * 
+ * +--------+--------+--------+--------+
+ * |  namelen (includes null)          |
+ * +--------+--------+--------+--------+
+ * |  name (null-terminated) ...       |
+ * +--------+--------+...+-------------+
+ */
+
+typedef struct {
+    uint32_t namelen;           /* Length of name including null */
+    /* char name[] follows */
+    /* Then: uint16_t reloc_count, followed by reloc_count uint32_t offsets */
+} d32_import_t;
 
 #pragma pack(pop)
 

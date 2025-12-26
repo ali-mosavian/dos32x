@@ -29,6 +29,7 @@ typedef struct {
     size_t size;
     uint32_t sh_type;
     uint32_t sh_flags;
+    uint32_t addr;              /* Original ELF virtual address */
     int elf_index;              /* Original ELF section index */
 } section_t;
 
@@ -63,6 +64,11 @@ static int num_relocs = 0;
 
 static const char *entry_symbol = "_main";  /* Default entry point */
 
+/* ELF symbol table reference for relocation target lookup */
+static Elf32_Sym *elf_symtab = NULL;
+static int elf_symtab_count = 0;
+static const char *elf_strtab = NULL;  /* String table for symbol names */
+
 /* Output buffer */
 static uint8_t *output_buffer = NULL;
 static size_t output_size = 0;
@@ -71,8 +77,65 @@ static size_t output_capacity = 0;
 /* Section indices in output */
 static int text_section = -1;
 static int data_section = -1;
-static int rodata_section = -1;
 static int bss_section = -1;
+
+/* Track all .rodata* sections (up to 16) */
+#define MAX_RODATA_SECTIONS 16
+static int rodata_sections[MAX_RODATA_SECTIONS];
+
+/* Import tracking */
+#define MAX_IMPORTS 256
+#define MAX_IMPORT_RELOCS 1024
+
+typedef struct {
+    const char *name;
+    int reloc_offsets[64];      /* Offsets in code section to patch */
+    int num_relocs;
+} import_t;
+
+static import_t imports[MAX_IMPORTS];
+static int num_imports = 0;
+
+/* Find or create an import entry for a symbol name */
+static int find_or_add_import(const char *name) {
+    /* Look for existing import */
+    for (int i = 0; i < num_imports; i++) {
+        if (strcmp(imports[i].name, name) == 0) {
+            return i;
+        }
+    }
+    
+    /* Create new import */
+    if (num_imports >= MAX_IMPORTS) {
+        fprintf(stderr, "Too many imports\n");
+        return -1;
+    }
+    
+    imports[num_imports].name = name;
+    imports[num_imports].num_relocs = 0;
+    return num_imports++;
+}
+
+/* Add a relocation to an import */
+static void add_import_reloc(int import_idx, uint32_t offset) {
+    if (import_idx < 0 || import_idx >= num_imports) return;
+    
+    import_t *imp = &imports[import_idx];
+    if (imp->num_relocs >= 64) {
+        fprintf(stderr, "Too many relocations for import %s\n", imp->name);
+        return;
+    }
+    
+    imp->reloc_offsets[imp->num_relocs++] = offset;
+}
+static int num_rodata_sections = 0;
+
+static int is_rodata_section(int sec_idx) {
+    for (int i = 0; i < num_rodata_sections; i++) {
+        if (rodata_sections[i] == sec_idx) return 1;
+    }
+    return 0;
+}
 
 /* ========================================================================== */
 /* Utility Functions */
@@ -184,9 +247,9 @@ static bool parse_elf(void) {
         return false;
     }
 
-    /* Check relocatable */
-    if (ehdr->e_type != ET_REL) {
-        fprintf(stderr, "Not a relocatable object file\n");
+    /* Check relocatable or executable (with --emit-relocs) */
+    if (ehdr->e_type != ET_REL && ehdr->e_type != ET_EXEC) {
+        fprintf(stderr, "Not a relocatable object or executable file\n");
         return false;
     }
 
@@ -216,6 +279,7 @@ static bool parse_elf(void) {
             /* String table is linked */
             Elf32_Shdr *strtab_shdr = &shdrs[shdrs[i].sh_link];
             strtab_data = (const char *)(file_data + strtab_shdr->sh_offset);
+            elf_strtab = strtab_data;  /* Save globally for import lookup */
             break;
         }
     }
@@ -251,6 +315,7 @@ static bool parse_elf(void) {
         sec->size = shdr->sh_size;
         sec->sh_type = shdr->sh_type;
         sec->sh_flags = shdr->sh_flags;
+        sec->addr = shdr->sh_addr;      /* Original ELF virtual address */
         sec->elf_index = i;
 
         if (shdr->sh_type == SHT_PROGBITS) {
@@ -261,10 +326,18 @@ static bool parse_elf(void) {
         }
 
         /* Track important sections */
-        if (strcmp(name, ".text") == 0) text_section = num_sections;
-        else if (strcmp(name, ".data") == 0) data_section = num_sections;
-        else if (strcmp(name, ".rodata") == 0) rodata_section = num_sections;
-        else if (strcmp(name, ".bss") == 0) bss_section = num_sections;
+        if (strcmp(name, ".text") == 0) {
+            text_section = num_sections;
+        } else if (strcmp(name, ".data") == 0) {
+            data_section = num_sections;
+        } else if (strncmp(name, ".rodata", 7) == 0) {
+            /* All .rodata* sections */
+            if (num_rodata_sections < MAX_RODATA_SECTIONS) {
+                rodata_sections[num_rodata_sections++] = num_sections;
+            }
+        } else if (strcmp(name, ".bss") == 0) {
+            bss_section = num_sections;
+        }
 
         printf("Section [%d] %s: size=%zu flags=0x%x\n",
                num_sections, name, sec->size, shdr->sh_flags);
@@ -275,6 +348,10 @@ static bool parse_elf(void) {
     /* Parse symbols */
     Elf32_Sym *syms = (Elf32_Sym *)(file_data + symtab_shdr->sh_offset);
     int nsyms = symtab_shdr->sh_size / sizeof(Elf32_Sym);
+    
+    /* Save for relocation target lookup */
+    elf_symtab = syms;
+    elf_symtab_count = nsyms;
 
     for (int i = 0; i < nsyms; i++) {
         Elf32_Sym *sym = &syms[i];
@@ -429,10 +506,16 @@ static void generate_d32(const char *output_path) {
         data_cursor += sections[data_section].size;
     }
 
-    if (rodata_section >= 0 && sections[rodata_section].data) {
-        output_pad(4);
-        section_offsets[rodata_section] = output_size - data_offset;
-        output_write(sections[rodata_section].data, sections[rodata_section].size);
+    /* Write all .rodata* sections */
+    for (int i = 0; i < num_rodata_sections; i++) {
+        int sec_idx = rodata_sections[i];
+        if (sec_idx >= 0 && sections[sec_idx].data) {
+            output_pad(4);  /* Align each section */
+            section_offsets[sec_idx] = output_size - data_offset;
+            output_write(sections[sec_idx].data, sections[sec_idx].size);
+            printf("  Added %s at data offset 0x%x\n", 
+                   sections[sec_idx].name, section_offsets[sec_idx]);
+        }
     }
 
     data_size = output_size - data_offset;
@@ -441,6 +524,70 @@ static void generate_d32(const char *output_path) {
     if (bss_section >= 0) {
         section_offsets[bss_section] = data_size;  /* BSS follows data */
         bss_size_total = sections[bss_section].size;
+    }
+
+    /* 
+     * Adjust relocation site values for combined sections.
+     * When rodata is combined with data, symbols in rodata need their
+     * offsets adjusted in the code/data that references them.
+     */
+    for (int i = 0; i < num_relocs; i++) {
+        reloc_t *r = &relocs[i];
+        
+        if (r->type != R_386_32) continue;
+        
+        /* Find what section the target symbol is in */
+        if (r->symbol >= elf_symtab_count) continue;
+        Elf32_Sym *target_sym = &elf_symtab[r->symbol];
+        int target_sec = find_section_by_elf_index(target_sym->st_shndx);
+        
+        /* For linked ELF files, values are absolute addresses. We need to:
+         * 1. Subtract the original section base to get section-relative offset
+         * 2. Add the new offset in our combined layout
+         * 
+         * For rodata targets: subtract rodata_addr, add new rodata offset in data
+         * For data targets: subtract data_addr, add 0 (data is at start)
+         * For code targets: subtract text_addr (values should be code-relative)
+         */
+        int32_t adjustment = 0;
+        if (target_sec == text_section) {
+            /* Subtract original text address to get code-relative offset */
+            adjustment = -(int32_t)sections[text_section].addr;
+        } else if (is_rodata_section(target_sec)) {
+            /* Subtract original rodata address, add new offset in combined data */
+            adjustment = (int32_t)section_offsets[target_sec] - 
+                        (int32_t)sections[target_sec].addr;
+        } else if (target_sec == data_section && data_section >= 0) {
+            /* Subtract original data address */
+            adjustment = (int32_t)section_offsets[data_section] - 
+                        (int32_t)sections[data_section].addr;
+        }
+        
+        if (adjustment == 0) continue;
+        
+        /* Patch the value at the relocation site in our output buffer 
+         * For linked ELF, r->offset is VMA - convert to section-relative first */
+        uint32_t patch_offset;
+        if (r->section == text_section) {
+            /* Convert VMA to section-relative for .text */
+            uint32_t sec_rel_offset = r->offset - sections[text_section].addr;
+            patch_offset = code_offset + sec_rel_offset;
+        } else if (r->section == data_section && data_section >= 0) {
+            uint32_t sec_rel_offset = r->offset - sections[data_section].addr;
+            patch_offset = data_offset + section_offsets[data_section] + sec_rel_offset;
+        } else if (is_rodata_section(r->section)) {
+            uint32_t sec_rel_offset = r->offset - sections[r->section].addr;
+            patch_offset = data_offset + section_offsets[r->section] + sec_rel_offset;
+        } else {
+            continue;
+        }
+        
+        if (patch_offset + 4 <= output_size) {
+            uint32_t *value = (uint32_t *)(output_buffer + patch_offset);
+            printf("Adjusting value at 0x%x: 0x%x + %d = 0x%x\n",
+                   patch_offset, *value, adjustment, *value + adjustment);
+            *value += adjustment;
+        }
     }
 
     /* Find entry point */
@@ -459,7 +606,7 @@ static void generate_d32(const char *output_path) {
         fprintf(stderr, "Warning: Entry symbol '%s' not found\n", entry_symbol);
     }
 
-    /* Generate relocations */
+    /* Generate relocations and collect imports */
     output_pad(4);
     uint32_t reloc_offset = output_size;
     uint16_t reloc_count = 0;
@@ -467,8 +614,29 @@ static void generate_d32(const char *output_path) {
     for (int i = 0; i < num_relocs; i++) {
         reloc_t *r = &relocs[i];
 
-        /* Only handle R_386_32 (absolute) relocations for now */
-        /* R_386_PC32 relocations don't need runtime fixup */
+        /* Check if this is an import (undefined symbol) */
+        if (r->symbol < elf_symtab_count) {
+            Elf32_Sym *target_sym = &elf_symtab[r->symbol];
+            
+            if (target_sym->st_shndx == SHN_UNDEF && target_sym->st_name != 0) {
+                /* This is an import - record it */
+                const char *sym_name = elf_strtab + target_sym->st_name;
+                
+                /* Only handle relocations in code section */
+                if (r->section == text_section && 
+                    (r->type == R_386_PC32 || r->type == R_386_32)) {
+                    int import_idx = find_or_add_import(sym_name);
+                    if (import_idx >= 0) {
+                        add_import_reloc(import_idx, r->offset);
+                        printf("Import: %s at offset 0x%x (type %d)\n",
+                               sym_name, r->offset, r->type);
+                    }
+                }
+                continue;  /* Don't add to regular relocations */
+            }
+        }
+
+        /* Only handle R_386_32 (absolute) relocations for internal symbols */
         if (r->type != R_386_32) {
             continue;
         }
@@ -477,14 +645,32 @@ static void generate_d32(const char *output_path) {
         d32r.offset = r->offset;
         d32r.type = D32_R_ABS32;
 
-        /* Determine which output section this is in */
+        /* Determine which output section this patch is in */
         if (r->section == text_section) {
             d32r.section = D32_SECTION_CODE;
-        } else if (r->section == data_section || r->section == rodata_section) {
+            /* For linked ELF, r->offset is VMA, convert to section-relative */
+            d32r.offset = r->offset - sections[text_section].addr;
+        } else if (r->section == data_section || is_rodata_section(r->section)) {
             d32r.section = D32_SECTION_DATA;
-            d32r.offset += section_offsets[r->section];
+            /* Convert VMA to section-relative, then add offset in combined data */
+            d32r.offset = r->offset - sections[r->section].addr + section_offsets[r->section];
         } else {
             continue;  /* Skip relocations in other sections */
+        }
+
+        /* Determine target section by looking up the symbol */
+        d32r.target = D32_SECTION_CODE;  /* Default to code */
+        if (r->symbol < elf_symtab_count) {
+            Elf32_Sym *target_sym = &elf_symtab[r->symbol];
+            int target_sec = find_section_by_elf_index(target_sym->st_shndx);
+            
+            if (target_sec == text_section) {
+                d32r.target = D32_SECTION_CODE;
+            } else if (target_sec == data_section || is_rodata_section(target_sec)) {
+                d32r.target = D32_SECTION_DATA;
+            } else if (target_sec == bss_section) {
+                d32r.target = 2;  /* BSS */
+            }
         }
 
         d32r.reserved = 0;
@@ -492,7 +678,8 @@ static void generate_d32(const char *output_path) {
         output_write(&d32r, sizeof(d32r));
         reloc_count++;
 
-        printf("D32 Reloc: offset=0x%x section=%d\n", d32r.offset, d32r.section);
+        printf("D32 Reloc: offset=0x%x section=%d target=%d\n", 
+               d32r.offset, d32r.section, d32r.target);
     }
 
     /* Generate exports (global function symbols) */
@@ -520,6 +707,30 @@ static void generate_d32(const char *output_path) {
         printf("Export: %s at 0x%x\n", sym->name, exp.offset);
     }
 
+    /* Generate imports */
+    output_pad(4);
+    uint32_t import_offset = output_size;
+    uint16_t import_count = num_imports;
+
+    for (int i = 0; i < num_imports; i++) {
+        import_t *imp = &imports[i];
+        
+        /* Write name length and name */
+        uint32_t namelen = strlen(imp->name) + 1;
+        output_write(&namelen, sizeof(namelen));
+        output_write(imp->name, namelen);
+        
+        /* Write relocation count and offsets */
+        uint16_t nrelocs = imp->num_relocs;
+        output_write(&nrelocs, sizeof(nrelocs));
+        for (int j = 0; j < imp->num_relocs; j++) {
+            uint32_t off = imp->reloc_offsets[j];
+            output_write(&off, sizeof(off));
+        }
+        
+        printf("Import: %s (%d relocations)\n", imp->name, imp->num_relocs);
+    }
+
     /* Fill in header */
     hdr.code_offset = code_offset;
     hdr.code_size = code_size;
@@ -531,6 +742,9 @@ static void generate_d32(const char *output_path) {
     hdr.reloc_count = reloc_count;
     hdr.export_offset = export_offset;
     hdr.export_count = export_count;
+    hdr.import_offset = import_offset;
+    hdr.import_count = import_count;
+    hdr.reserved = 0;
 
     memcpy(output_buffer, &hdr, sizeof(hdr));
 
@@ -550,6 +764,7 @@ static void generate_d32(const char *output_path) {
     printf("  BSS:     %u bytes\n", bss_size_total);
     printf("  Relocs:  %u entries\n", reloc_count);
     printf("  Exports: %u symbols\n", export_count);
+    printf("  Imports: %u symbols\n", import_count);
     printf("  Total:   %zu bytes\n", output_size);
 }
 

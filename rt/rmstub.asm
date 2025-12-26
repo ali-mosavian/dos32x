@@ -461,21 +461,41 @@ pm_entry32:
     ;   [esp+4]  = heap base  
     ;   [esp+0]  = filename linear address
 
-    ; Get segment base FIRST (needed for all message access)
-    mov eax, [esp+12]
-    mov [pm_seg_base], eax
-
-    ; Save parameters to variables (now we can use get_linear_addr)
-    mov eax, [esp+0]
-    mov [pm_filename], eax
-    mov eax, [esp+4]
-    mov [pm_heap_base], eax
-    mov eax, [esp+8]
-    mov [pm_heap_size], eax
+    ; Store parameters at FIXED locations in heap (first 64 bytes reserved)
+    ; This avoids the problem of DS base=0 corrupting our variables
+    ; Heap layout: [0-63] = runtime state, [64+] = available for allocation
+    ;   heap+0:  seg_base
+    ;   heap+4:  heap_base
+    ;   heap+8:  heap_size
+    ;   heap+12: heap_ptr (current allocation pointer)
+    ;   heap+16: filename
+    ;   heap+20: runtime_fn
     
-    ; Initialize heap pointer (simple bump allocator)
-    mov eax, [pm_heap_base]
-    mov [pm_heap_ptr], eax
+    mov ebp, [esp+4]            ; EBP = heap_base (our state structure)
+    
+    ; Store segment base at heap+0
+    mov eax, [esp+12]
+    mov [ebp+0], eax            ; seg_base
+    
+    ; Store heap parameters
+    mov eax, [esp+4]
+    mov [ebp+4], eax            ; heap_base
+    mov eax, [esp+8]
+    mov [ebp+8], eax            ; heap_size
+    
+    ; Initialize heap pointer (skip first 64 bytes for state)
+    mov eax, [esp+4]
+    add eax, 64
+    mov [ebp+12], eax           ; heap_ptr
+    
+    ; Store filename
+    mov eax, [esp+0]
+    mov [ebp+16], eax           ; filename
+    
+    ; Calculate runtime filename linear address
+    mov eax, runtime_filename
+    add eax, [ebp+0]            ; + seg_base
+    mov [ebp+20], eax           ; runtime_fn
 
     ; Print 32-bit mode message
     mov esi, msg_pm32_ok
@@ -486,12 +506,12 @@ pm_entry32:
     mov esi, msg_heap_at
     call get_linear_addr
     call print_string_32
-    mov eax, [pm_heap_base]
+    mov eax, [ebp+4]            ; heap_base
     call print_hex_32
     mov esi, msg_heap_size_str
     call get_linear_addr
     call print_string_32
-    mov eax, [pm_heap_size]
+    mov eax, [ebp+8]            ; heap_size
     call print_dec_32
     mov esi, msg_bytes
     call get_linear_addr
@@ -501,7 +521,7 @@ pm_entry32:
     mov esi, msg_paren
     call get_linear_addr
     call print_string_32
-    mov eax, [pm_heap_size]
+    mov eax, [ebp+8]            ; heap_size from state
     shr eax, 10                 ; Divide by 1024 for KB
     cmp eax, 1024
     jb .print_kb
@@ -519,18 +539,33 @@ pm_entry32:
     call print_string_32
 .heap_info_done:
 
-    ; Now load the D32 file
+    ; Debug: compare addresses
     mov esi, msg_loading
     call get_linear_addr
     call print_string_32
-    mov esi, [pm_filename]      ; Already a linear address
+    
+    ; Print pm_filename address
+    mov eax, [ebp+16]           ; filename
+    call print_hex_32
+    mov al, ' '
+    call print_char_32
+    
+    ; Print pm_runtime_fn address
+    mov eax, [ebp+20]           ; runtime_fn
+    call print_hex_32
+    mov esi, msg_newline
+    call get_linear_addr
+    call print_string_32
+    
+    ; Print runtime filename
+    mov esi, [ebp+20]           ; runtime_fn
     call print_string_32
     mov esi, msg_newline
     call get_linear_addr
     call print_string_32
     
-    ; Open file using DOS (via DPMI)
-    mov esi, [pm_filename]
+    ; Open RUNTIME.D32 using DOS (via DPMI)
+    mov esi, [ebp+20]           ; runtime_fn
     call dos_open_file
     test eax, eax
     js .open_failed
@@ -558,11 +593,11 @@ pm_entry32:
     call pm_alloc
     test eax, eax
     jz .alloc_failed
-    mov [pm_file_buffer], eax
+    mov [ebp+28], eax           ; file_buffer in state
     
     ; Read file into buffer (using extended memory transfer)
     mov ebx, [pm_file_handle]
-    mov ecx, [pm_file_buffer]
+    mov ecx, [ebp+28]           ; file_buffer
     mov edx, [pm_file_size]
     call dos_read_file_ext
     test eax, eax
@@ -573,7 +608,7 @@ pm_entry32:
     call dos_close_file
     
     ; Verify D32 magic
-    mov esi, [pm_file_buffer]
+    mov esi, [ebp+28]           ; file_buffer
     cmp dword [esi], 0x21323344  ; "D32!"
     jne .bad_magic
     
@@ -581,18 +616,79 @@ pm_entry32:
     call get_linear_addr
     call print_string_32
     
-    ; TODO: Apply relocations and call entry point
-    ; For now, just print success
+    ; Allocate and zero BSS section
+    ; We need to allocate bss_size bytes and zero them
+    mov esi, [ebp+28]           ; file_buffer (header)
+    mov eax, [esi+24]           ; bss_size (offset 0x18)
+    test eax, eax
+    jz .no_bss
     
-    mov esi, msg_success
-    call get_linear_addr
-    call print_string_32
+    ; Allocate BSS
+    push eax                    ; Save bss_size
+    call pm_alloc
+    pop ecx                     ; ECX = bss_size
+    test eax, eax
+    jz .alloc_failed
     
-    ; Exit successfully
-    mov eax, 0x4C00
+    ; Save BSS base in state structure (use offset 32 which was unused)
+    mov [ebp+32], eax           ; bss_base in state
+    
+    ; EAX = BSS base address, ECX = size
+    ; Zero it using rep stosb
+    push edi
+    mov edi, eax
+    xor eax, eax                ; Zero
+    rep stosb                   ; Zero ECX bytes at EDI
+    pop edi
+    jmp .bss_done
+    
+.no_bss:
+    ; No BSS - set bss_base to 0
+    mov dword [ebp+32], 0
+    
+.bss_done:
+    
+    ; Apply relocations to RUNTIME.D32
+    call apply_runtime_relocs
+    test eax, eax
+    jnz .reloc_failed
+    
+    ; Call _runtime_main(heap_base, heap_size, cmdline)
+    ; Load all values into registers first
+    mov eax, [ebp+12]           ; heap_ptr
+    mov ebx, [ebp+8]            ; heap_size  
+    mov ecx, [ebp+16]           ; filename
+    mov edx, [ebp+24]           ; entry point
+    
+    ; Print what we're about to pass
+    push eax
+    mov al, '['
+    call print_char_32
+    mov eax, [esp]
+    call print_hex_32
+    mov al, ']'
+    call print_char_32
+    pop eax
+    
+    ; Call _runtime_main(heap_base, heap_size, cmdline)
+    push ecx                    ; cmdline
+    push ebx                    ; heap_size
+    push eax                    ; heap_ptr as heap_base
+    call edx                    ; entry point
+    add esp, 12
+    
+    ; Exit with return code from runtime
+    and eax, 0xFF
+    or eax, 0x4C00
     call dos_int21
     cli
     hlt
+
+.reloc_failed:
+    mov esi, msg_reloc_fail
+    call get_linear_addr
+    call print_string_32
+    jmp .exit_error
 
 .open_failed:
     mov esi, msg_open_fail
@@ -625,13 +721,128 @@ pm_entry32:
     hlt
 
 ; ============================================================================
+; Apply Relocations to RUNTIME.D32
+; Returns: EAX = 0 success, -1 error
+; ============================================================================
+
+apply_runtime_relocs:
+    ; Use stack for local variables to avoid corrupted pm_* memory
+    ; Stack frame:
+    ;   [ebp-4]  = code_base
+    ;   [ebp-8]  = data_base
+    ;   [ebp-12] = reloc_count
+    ;   [ebp-16] = entry_offset
+    push ebx
+    push ecx
+    push edx
+    push esi
+    push edi
+    
+    sub esp, 16                 ; Local variables
+
+    mov esi, [ebp+28]           ; file_buffer from state
+    
+    ; Read header fields into locals
+    mov eax, [esi+8]            ; code_offset
+    add eax, [ebp+28]           ; + file_buffer = code_base
+    mov [esp+12], eax           ; code_base at esp+12
+    
+    mov eax, [esi+16]           ; data_offset  
+    add eax, [ebp+28]           ; + file_buffer = data_base
+    mov [esp+8], eax            ; data_base at esp+8
+    
+    mov eax, [esi+28]           ; entry_point offset
+    mov [esp+0], eax            ; entry_offset at esp+0
+    
+    movzx eax, word [esi+36]    ; reloc_count
+    mov [esp+4], eax            ; reloc_count at esp+4
+
+    ; Entry point = code_base + entry_offset
+    mov eax, [esp+12]           ; code_base
+    add eax, [esp+0]            ; + entry_offset
+    mov [ebp+24], eax           ; Store runtime_entry in state
+
+    ; Process relocations
+    mov ecx, [esp+4]            ; reloc_count
+    test ecx, ecx
+    jz .relocs_done
+
+    ; ESI = file_buffer + reloc_offset
+    mov esi, [ebp+28]           ; file_buffer (also is header pointer)
+    mov edi, [esi+32]           ; reloc_offset from header
+    add esi, edi                ; ESI = relocation table
+
+.reloc_loop:
+    ; Relocation entry: offset[4], type[1], section[1], target[1], reserved[1]
+    mov eax, [esi]              ; offset
+    movzx ebx, byte [esi+4]     ; type
+    movzx edx, byte [esi+5]     ; section (0=code, 1=data)
+    push ecx
+    movzx ecx, byte [esi+6]     ; target (0=code, 1=data, 2=bss)
+
+    ; Only handle ABS32 (type 1)
+    cmp bl, 1
+    jne .next_reloc
+
+    ; Calculate patch address based on section
+    test dl, dl
+    jnz .patch_data
+    mov edi, [esp+16]           ; code_base (esp+12 + 4 for pushed ecx)
+    jmp .calc_patch
+.patch_data:
+    mov edi, [esp+12]           ; data_base (esp+8 + 4 for pushed ecx)
+.calc_patch:
+    add edi, eax                ; EDI = address to patch
+
+    ; Determine which base to add based on target
+    mov eax, [edi]              ; Get current value
+    cmp cl, 1
+    je .target_data
+    cmp cl, 2
+    je .target_bss
+    ; Default: target is code
+    add eax, [esp+16]           ; + code_base
+    jmp .store_reloc
+.target_data:
+    add eax, [esp+12]           ; + data_base
+    jmp .store_reloc
+.target_bss:
+    ; BSS is at separately allocated memory
+    ; Get bss_base from state structure at [ebp+32]
+    add eax, [ebp+32]           ; + bss_base
+.store_reloc:
+    mov [edi], eax
+
+.next_reloc:
+    pop ecx
+    add esi, 8
+    dec ecx
+    jnz .reloc_loop
+
+.relocs_done:
+    add esp, 16                 ; Clean up local variables
+    xor eax, eax
+    jmp .done
+
+.fail:
+    mov eax, -1
+.done:
+    pop edi
+    pop esi
+    pop edx
+    pop ecx
+    pop ebx
+    ret
+
+; ============================================================================
 ; 32-bit Helper: Get Linear Address
 ; ESI = offset within our segment
 ; Returns: ESI = linear address
 ; ============================================================================
 
 get_linear_addr:
-    add esi, [pm_seg_base]
+    ; EBP must point to our state structure (at heap_base)
+    add esi, [ebp+0]            ; seg_base is at heap+0
     ret
 
 ; ============================================================================
@@ -970,6 +1181,8 @@ print_dec_32:
 ; ============================================================================
 
 pm_alloc:
+    ; EBP must point to state structure
+    ; State: heap+4=base, heap+8=size, heap+12=ptr
     push ebx
     push ecx
     
@@ -978,20 +1191,20 @@ pm_alloc:
     and eax, ~15
     
     ; Check if we have enough space
-    mov ebx, [pm_heap_ptr]
+    mov ebx, [ebp+12]           ; heap_ptr
     mov ecx, ebx
     add ecx, eax
     
     ; Check against heap end
-    mov ebx, [pm_heap_base]
-    add ebx, [pm_heap_size]
+    mov ebx, [ebp+4]            ; heap_base
+    add ebx, [ebp+8]            ; + heap_size
     sub ebx, 4096               ; Leave 4KB for stack
     cmp ecx, ebx
     ja .no_mem
     
     ; Allocate
-    mov eax, [pm_heap_ptr]
-    mov [pm_heap_ptr], ecx
+    mov eax, [ebp+12]           ; heap_ptr
+    mov [ebp+12], ecx           ; Update heap_ptr
     jmp .done
     
 .no_mem:
@@ -1102,10 +1315,8 @@ dos_file_size:
     mov ax, [edi+28]            ; AX
     push eax                    ; Save size
     
-    ; Seek back to start
-    mov eax, [esp+4+16]         ; Get original BX (handle)
+    ; Seek back to start (handle still in [edi+16] from first seek)
     mov dword [edi+28], 0x4200  ; Seek from start
-    mov [edi+16], eax
     mov dword [edi+24], 0
     mov dword [edi+20], 0
     
@@ -1196,7 +1407,7 @@ dos_read_chunk:
     mov dword [edi+28], 0x3F00  ; AX = 3F00h
     mov [edi+16], ebx           ; BX = handle
     mov [edi+24], edx           ; CX = count
-    mov [edi+36], cx            ; DS = buffer segment
+    mov word [edi+36], cx       ; DS = buffer segment (ECX contains segment)
     mov dword [edi+20], 0       ; DX = offset 0
     
     mov ax, 0x0300
@@ -1280,6 +1491,7 @@ dos_read_file_ext:
     mov esi, eax                ; ESI = this chunk size
     
     ; Read chunk into transfer buffer
+    mov ebx, [ebp+20]           ; File handle (saved on stack)
     mov ecx, [pm_xfer_seg]
     mov edx, esi
     call dos_read_chunk
@@ -1392,6 +1604,7 @@ dos_close_file:
 
 pm_seg_base:     dd 0           ; Linear base of our code/data segment
 pm_filename:     dd 0
+pm_runtime_fn:   dd 0
 pm_heap_base:    dd 0
 pm_heap_size:    dd 0
 pm_heap_ptr:     dd 0
@@ -1400,6 +1613,17 @@ pm_file_size:    dd 0
 pm_file_buffer:  dd 0
 pm_xfer_seg:     dd 0        ; Transfer buffer segment
 pm_xfer_linear:  dd 0        ; Transfer buffer linear address
+
+; Runtime relocation variables
+pm_rt_code_off:   dd 0
+pm_rt_data_off:   dd 0
+pm_rt_data_size:  dd 0
+pm_rt_entry_off:  dd 0
+pm_rt_reloc_off:  dd 0
+pm_rt_reloc_cnt:  dd 0
+pm_rt_code_base:  dd 0
+pm_rt_data_base:  dd 0
+pm_runtime_entry: dd 0
 
 ; ============================================================================
 ; Back to 16-bit code
@@ -1533,9 +1757,13 @@ msg_paren:       db "(", 0
 msg_kb:          db " KB)", 13, 10, 0
 msg_mb:          db " MB)", 13, 10, 0
 msg_loading:     db "Loading: ", 0
+runtime_filename: db "D:", 0x5C, "RUNTIME.D32", 0  ; 0x5C = backslash
 msg_newline:     db 13, 10, 0
 msg_file_size:   db "File size: ", 0
-msg_d32_valid:   db "D32 header valid.", 13, 10, 0
+msg_d32_valid:   db "D32 header valid. ", 0
+msg_relocs_ok:   db "Relocations applied.", 0
+msg_entry_at:    db "Entry point: ", 0
+msg_reloc_fail:  db "Error: Relocation failed.", 13, 10, 0
 msg_success:     db "D32 loaded successfully!", 13, 10, 0
 msg_open_fail:   db "Error: Cannot open file.", 13, 10, 0
 msg_read_fail:   db "Error: Cannot read file.", 13, 10, 0

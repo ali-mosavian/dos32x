@@ -105,13 +105,14 @@ def generate_batch_file(d32_file: str, pause_at_end: bool = False) -> str:
     """Generate DOS batch file to run D32 program."""
     # Note: DOS doesn't support 2>&1 redirection like Unix
     # CWSDPMI -p runs in permanent mode (stays resident)
-    pause_cmd = "PAUSE" if pause_at_end else "EXIT"
+    pause_cmd = "PAUSE" if pause_at_end else ""
     return f"""@ECHO OFF
 D:
 CD D:\\
 
 REM Clear old output
 IF EXIST D:\\OUTPUT.TXT DEL D:\\OUTPUT.TXT
+IF EXIST D:\\SCREEN.TXT DEL D:\\SCREEN.TXT
 
 REM Set up DPMI (permanent mode)
 ECHO Loading DPMI host...
@@ -134,7 +135,11 @@ ECHO ======================== >> D:\\OUTPUT.TXT
 ECHO Exit code: %EXITCODE%
 ECHO Exit code: %EXITCODE% >> D:\\OUTPUT.TXT
 
+REM Capture video buffer for debugging
+IF EXIST D:\\VDUMP.COM D:\\VDUMP.COM
+
 {pause_cmd}
+EXIT
 """
 
 
@@ -196,9 +201,21 @@ def run_d32_program(
     work_loader = output_dir / "D32LOAD.COM"
     work_loader.write_bytes(d32load.read_bytes())
 
+    # Copy RUNTIME.D32 (C runtime)
+    runtime_path = BUILD_DIR / "RUNTIME.D32"
+    if runtime_path.exists():
+        work_runtime = output_dir / "RUNTIME.D32"
+        work_runtime.write_bytes(runtime_path.read_bytes())
+
     work_cwsdpmi = output_dir / "CWSDPMI.EXE"
     cwsdpmi_src = DOSBOX_DIR / "CWSDPMI.EXE"
     work_cwsdpmi.write_bytes(cwsdpmi_src.read_bytes())
+
+    # Copy video buffer dump tool
+    vdump_path = BUILD_DIR / "vdump.com"
+    if vdump_path.exists():
+        work_vdump = output_dir / "VDUMP.COM"
+        work_vdump.write_bytes(vdump_path.read_bytes())
 
     # Generate batch file
     # In visible mode, pause at end so user can see output
@@ -269,6 +286,12 @@ def run_d32_program(
         output_content = output_file.read_text(encoding="latin-1", errors="replace")
     else:
         output_content = result.stdout + result.stderr
+
+    # Read video buffer capture if available
+    screen_file = output_dir / "SCREEN.TXT"
+    if screen_file.exists():
+        screen_content = screen_file.read_text(encoding="latin-1", errors="replace")
+        output_content += "\n\n=== VIDEO BUFFER CAPTURE ===\n" + screen_content
 
     # Parse exit code from output
     exit_code = None

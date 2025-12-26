@@ -16,7 +16,6 @@
 #include <stdint.h>
 
 /* External functions */
-extern void *pm_alloc(unsigned int size);
 extern void *memset(void *s, int c, unsigned int n);
 
 /* ========================================================================== */
@@ -28,9 +27,6 @@ extern void *memset(void *s, int c, unsigned int n);
 
 /* Alignment for allocations */
 #define ALIGNMENT       16
-
-/* Initial heap size to request */
-#define INITIAL_HEAP    (256 * 1024)  /* 256 KB */
 
 /* ========================================================================== */
 /* Block Header */
@@ -88,23 +84,30 @@ static int heap_initialized = 0;
 /* Heap Initialization */
 /* ========================================================================== */
 
-static int init_heap(void) {
-    if (heap_initialized) {
-        return 1;
+/*
+ * Initialize the heap with a pre-allocated memory region.
+ * Must be called before any malloc/free operations.
+ *
+ * base: Start of heap memory region
+ * size: Size of heap in bytes
+ */
+void malloc_init(void *base, uint32_t size) {
+    if (heap_initialized || !base || size < MIN_ALLOC_SIZE) {
+        return;
     }
 
-    /* Allocate initial heap from protected mode runtime */
-    void *mem = pm_alloc(INITIAL_HEAP);
-    if (!mem) {
-        return 0;
-    }
+    /* Align base to 16 bytes */
+    uint32_t addr = (uint32_t)base;
+    uint32_t aligned = (addr + ALIGNMENT - 1) & ~(ALIGNMENT - 1);
+    size -= (aligned - addr);
+    size &= ~(ALIGNMENT - 1);  /* Align size down */
 
-    heap_start = (uint8_t *)mem;
-    heap_end = heap_start + INITIAL_HEAP;
+    heap_start = (uint8_t *)aligned;
+    heap_end = heap_start + size;
 
     /* Create a single free block spanning the entire heap */
     block_header_t *block = (block_header_t *)heap_start;
-    block->size = INITIAL_HEAP;
+    block->size = size;
     block->prev_size = 0;
     SET_FREE(block);
 
@@ -115,7 +118,6 @@ static int init_heap(void) {
     free_list_head.prev_free = block;
 
     heap_initialized = 1;
-    return 1;
 }
 
 /* ========================================================================== */
@@ -246,8 +248,8 @@ void *malloc(size_t size) {
         return NULL;
     }
 
-    /* Initialize heap if needed */
-    if (!heap_initialized && !init_heap()) {
+    /* Heap must be initialized with malloc_init() first */
+    if (!heap_initialized) {
         return NULL;
     }
 

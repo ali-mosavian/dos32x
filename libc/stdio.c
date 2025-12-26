@@ -2,15 +2,17 @@
  * D32 Micro libc - Standard I/O Functions
  *
  * Minimal printf and console output for the D32 runtime.
- * Output is sent via DPMI to DOS INT 21h or BIOS INT 10h.
+ * Output is sent via direct VRAM writes or DOS syscalls.
  */
 
 #include <stddef.h>
 #include <stdint.h>
 #include <stdarg.h>
 
-/* External function provided by pmrt.asm */
-extern void dos_print(const char *str);
+/* External functions from dossys */
+extern void _video_putchar(char c);
+extern void dos_puts(const char *s);
+extern void dos_putchar(char c);
 
 /* ========================================================================== */
 /* Console Output */
@@ -20,10 +22,7 @@ extern void dos_print(const char *str);
  * Output a single character.
  */
 int putchar(int c) {
-    char buf[2];
-    buf[0] = (char)c;
-    buf[1] = '\0';
-    dos_print(buf);
+    _video_putchar((char)c);
     return c;
 }
 
@@ -31,8 +30,8 @@ int putchar(int c) {
  * Output a string followed by newline.
  */
 int puts(const char *s) {
-    dos_print(s);
-    dos_print("\r\n");
+    dos_puts(s);
+    dos_puts("\r\n");
     return 0;
 }
 
@@ -230,7 +229,7 @@ int vprintf(const char *format, va_list ap) {
             case 'p': {
                 /* Pointer: print as 0x followed by hex */
                 unsigned long v = (unsigned long)(uintptr_t)va_arg(ap, void *);
-                dos_print("0x");
+                dos_puts("0x");
                 count += 2;
                 const char *p = format_ulong(numbuf, v, 16, 0);
                 while (*p) {
