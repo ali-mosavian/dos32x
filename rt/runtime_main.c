@@ -1,18 +1,89 @@
 /*
- * D32 Runtime Main Entry Point
+ * D32 Runtime - Flat Binary Version
  *
- * This is the entry point for the C runtime, called by rmstub.asm after
- * loading RUNTIME.D32 into extended memory and applying relocations.
+ * This is loaded at a fixed address (0x400000) by the bootstrap.
+ * No relocations are needed because all addresses are absolute.
  *
  * The runtime provides:
- * - D32 loader with full relocation support
- * - malloc/free memory management
- * - printf and basic I/O
- * - DOS syscall wrappers
+ * - rt_init: Initialize heap and runtime state
+ * - rt_load_library: Load D32 libraries (with relocation support)
+ * - rt_get_export: Get address of exported function
+ * - rt_alloc_callback: Allocate DPMI callback for function
  */
 
 #include <stdint.h>
 #include "../include/d32.h"
+
+/* ========================================================================== */
+/* Fixed Address Runtime Entry Point
+ *
+ * _start is placed at the very beginning of the binary (offset 0).
+ * The bootstrap loads RUNTIME.BIN at 0x400000 and jumps here.
+ *
+ * Parameters (on stack, 32-bit cdecl):
+ *   heap_base - Linear address of heap memory
+ *   heap_size - Size of heap in bytes
+ *
+ * Returns:
+ *   EAX = 0 on success, non-zero on error
+ * ========================================================================== */
+
+/* Forward declarations for functions used in _start */
+extern void malloc_init(void *base, uint32_t size);
+extern int _dos_alloc(uint32_t paragraphs);
+extern void dos_init_xfer(uint32_t linear, uint16_t segment);
+extern void dos_puts(const char *s);
+extern void *memset(void *s, int c, uint32_t n);
+
+/* Forward declarations for rt_* API */
+uint32_t rt_load_library(const char *filename);
+uint32_t rt_get_export(uint32_t handle, const char *name);
+uint32_t rt_alloc_callback(uint32_t func_addr, uint32_t arg_count);
+
+/* Forward declarations for helper functions used in _start */
+static void print_hex(uint32_t val);
+static void print_dec(uint32_t val);
+
+/* Library table - declared early for _start */
+#define MAX_LIBRARIES 16
+typedef struct {
+    uint32_t loaded;
+    uint32_t file_base;
+    uint32_t code_base;
+    uint32_t data_base;
+    uint32_t bss_base;
+    uint16_t export_count;
+    uint32_t export_offset;
+} d32_library_t;
+static d32_library_t libraries[MAX_LIBRARIES];
+
+__attribute__((section(".text._start")))
+int _start(uint32_t heap_base, uint32_t heap_size) {
+    /* Initialize heap */
+    malloc_init((void *)heap_base, heap_size);
+    
+    /* Allocate DOS transfer buffer */
+    int xfer_result = _dos_alloc(256);  /* 4KB */
+    if (xfer_result != -1) {
+        uint16_t segment = xfer_result & 0xFFFF;
+        uint32_t linear = (uint32_t)segment << 4;
+        dos_init_xfer(linear, segment);
+    }
+    
+    /* Clear library table */
+    memset(libraries, 0, sizeof(libraries));
+    
+    dos_puts("D32 Runtime v2.0 (Flat Binary)\r\n");
+    dos_puts("Base: 0x400000\r\n");
+    dos_puts("Heap: ");
+    print_hex(heap_base);
+    dos_puts(" (");
+    print_dec(heap_size / 1024);
+    dos_puts(" KB)\r\n");
+    dos_puts("Runtime ready.\r\n");
+    
+    return 0;  /* Success */
+}
 
 /* Forward declarations - implemented in other modules */
 
@@ -56,26 +127,6 @@ static struct {
     uint32_t entry_point;       /* Entry point address */
     uint32_t loaded;            /* Non-zero if loaded */
 } d32;
-
-/* ========================================================================== */
-/* Library Manager State (for TSR/bridge mode)                                */
-/* ========================================================================== */
-
-#define MAX_LIBRARIES 16
-
-/* Per-library state */
-typedef struct {
-    uint32_t loaded;            /* Non-zero if slot is used */
-    uint32_t file_base;         /* Address of loaded D32 file */
-    uint32_t code_base;         /* Runtime address of code */
-    uint32_t data_base;         /* Runtime address of data */
-    uint32_t bss_base;          /* Runtime address of BSS */
-    uint16_t export_count;      /* Number of exports */
-    uint32_t export_offset;     /* Offset to export table (from file_base) */
-} d32_library_t;
-
-/* Global library table */
-static d32_library_t libraries[MAX_LIBRARIES];
 
 /* TSR mode flag */
 static int tsr_mode_active = 0;
@@ -759,5 +810,72 @@ void _runtime_main(uint32_t heap_base, uint32_t heap_size, const char *cmdline) 
     dos_puts("\r\n");
     
     dos_exit(result);
+}
+
+/* ========================================================================== */
+/* Runtime API Functions (called by bootstrap via fixed offsets)
+ * These are simple wrappers around the internal functions.
+ * ========================================================================== */
+
+/*
+ * rt_load_library - Load a D32 library
+ * Wrapper for d32_load_library
+ */
+uint32_t rt_load_library(const char *filename) {
+    return d32_load_library(filename);
+}
+
+/*
+ * rt_get_export - Get address of exported function
+ * Wrapper for d32_get_export
+ */
+uint32_t rt_get_export(uint32_t handle, const char *name) {
+    return d32_get_export(handle, name);
+}
+
+/* Callback table */
+#define MAX_CALLBACKS 64
+static struct {
+    uint32_t func_addr;
+    uint32_t arg_count;
+    uint16_t rm_seg;
+    uint16_t rm_off;
+} callback_table[MAX_CALLBACKS];
+static int callback_count = 0;
+
+/*
+ * rt_alloc_callback - Allocate a DPMI callback for a function
+ *
+ * This registers the function and allocates a real-mode callback
+ * via DPMI function 0x0303.
+ *
+ * @param func_addr   Linear address of 32-bit function
+ * @param arg_count   Number of 16-bit arguments the function expects
+ * @return            Packed SEG:OFF (seg in high 16 bits, off in low 16)
+ *                    or 0 on error
+ */
+uint32_t rt_alloc_callback(uint32_t func_addr, uint32_t arg_count) {
+    if (callback_count >= MAX_CALLBACKS) {
+        dos_puts("Error: Too many callbacks\r\n");
+        return 0;
+    }
+    
+    /* Store callback info */
+    int idx = callback_count++;
+    callback_table[idx].func_addr = func_addr;
+    callback_table[idx].arg_count = arg_count;
+    
+    /* TODO: Allocate real DPMI callback via rm_alloc_callback */
+    /* For now, return a placeholder that indicates the index */
+    dos_puts("rt_alloc_callback: func=");
+    print_hex(func_addr);
+    dos_puts(" args=");
+    print_dec(arg_count);
+    dos_puts(" idx=");
+    print_dec(idx);
+    dos_puts("\r\n");
+    
+    /* Return placeholder - will be replaced with actual DPMI callback */
+    return 0;
 }
 

@@ -409,6 +409,201 @@ def run_d32_program(
     )
 
 
+def generate_init_test_batch(pause_at_end: bool = False) -> str:
+    """Generate DOS batch file to test new d32_init."""
+    pause_cmd = "PAUSE" if pause_at_end else ""
+    return f"""@ECHO OFF
+D:
+CD D:\\
+
+REM Clear old output
+IF EXIST D:\\OUTPUT.TXT DEL D:\\OUTPUT.TXT
+IF EXIST D:\\SCREEN.TXT DEL D:\\SCREEN.TXT
+
+REM Set up DPMI (permanent mode)
+ECHO Init Test > D:\\OUTPUT.TXT
+ECHO Loading DPMI host...
+ECHO Loading DPMI host... >> D:\\OUTPUT.TXT
+D:\\CWSDPMI.EXE -p
+
+ECHO Running tinit.com...
+ECHO Running tinit.com... >> D:\\OUTPUT.TXT
+D:\\TINIT.COM
+ECHO tinit returned: %ERRORLEVEL% >> D:\\OUTPUT.TXT
+
+REM Capture video buffer
+IF EXIST D:\\VDUMP.COM D:\\VDUMP.COM
+
+{pause_cmd}
+EXIT
+"""
+
+
+def run_init_test(
+    timeout: int = 30,
+    output_dir: Path | None = None,
+    headless: bool = True,
+) -> TestResult:
+    """
+    Test the new d32_init (test_init.com with RUNTIME.BIN).
+
+    Returns:
+        TestResult with output and status
+    """
+    dosbox_exe = find_dosbox()
+    if not dosbox_exe:
+        return TestResult(
+            success=False,
+            output="DOSBox not found. Please install DOSBox.",
+            exit_code=None,
+            duration_ms=0,
+        )
+
+    if not ensure_cwsdpmi():
+        return TestResult(
+            success=False,
+            output="CWSDPMI.EXE not available",
+            exit_code=None,
+            duration_ms=0,
+        )
+
+    # Check for test_init.com
+    test_init = BUILD_DIR / "test_init.com"
+    if not test_init.exists():
+        return TestResult(
+            success=False,
+            output=f"test_init.com not found at {test_init}",
+            exit_code=None,
+            duration_ms=0,
+        )
+
+    # Check for RUNTIME.BIN
+    runtime_bin = BUILD_DIR / "RUNTIME.BIN"
+    if not runtime_bin.exists():
+        return TestResult(
+            success=False,
+            output=f"RUNTIME.BIN not found at {runtime_bin}",
+            exit_code=None,
+            duration_ms=0,
+        )
+
+    # Create output directory
+    if output_dir:
+        output_dir = Path(output_dir)
+    else:
+        output_dir = (
+            OUTPUTS_DIR
+            / f"init_test_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        )
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    # Copy files
+    import shutil
+
+    shutil.copy(DOSBOX_CONF, output_dir / "dosbox.conf")
+    shutil.copy(DOSBOX_DIR / "CWSDPMI.EXE", output_dir / "CWSDPMI.EXE")
+    shutil.copy(test_init, output_dir / "TINIT.COM")
+    shutil.copy(runtime_bin, output_dir / "RUNTIME.BIN")
+
+    # Copy vdump if available
+    vdump = BUILD_DIR / "vdump.com"
+    if vdump.exists():
+        shutil.copy(vdump, output_dir / "VDUMP.COM")
+
+    # Copy hello_simple for debugging
+    hello_simple = BUILD_DIR / "hello_simple.com"
+    if hello_simple.exists():
+        shutil.copy(hello_simple, output_dir / "HELLO_S.COM")
+
+    # Generate batch file
+    batch_content = generate_init_test_batch(pause_at_end=not headless)
+    batch_file = output_dir / "RUN.BAT"
+    batch_file.write_text(batch_content, encoding="ascii")
+
+    # Build DOSBox command
+    work_abs = output_dir.resolve()
+    conf_abs = DOSBOX_CONF.resolve()
+
+    dosbox_cmd = [str(dosbox_exe), "-conf", str(conf_abs)]
+    if headless:
+        dosbox_cmd.append("-exit")
+
+    dosbox_cmd.extend([
+        "-c", f"MOUNT D {work_abs}",
+        "-c", "D:",
+        "-c", "D:\\RUN.BAT",
+    ])
+
+    env = os.environ.copy()
+    if headless:
+        env["SDL_VIDEODRIVER"] = "dummy"
+    else:
+        env.pop("SDL_VIDEODRIVER", None)
+
+    effective_timeout = timeout if headless else 300
+    start_time = datetime.now()
+    try:
+        result = subprocess.run(
+            dosbox_cmd,
+            capture_output=True,
+            text=True,
+            timeout=effective_timeout,
+            cwd=str(DOSBOX_DIR),
+            env=env,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        duration = int((datetime.now() - start_time).total_seconds() * 1000)
+        return TestResult(
+            success=False,
+            output="DOSBox timed out",
+            exit_code=None,
+            duration_ms=duration,
+        )
+
+    duration = int((datetime.now() - start_time).total_seconds() * 1000)
+
+    # Read output
+    output_file = output_dir / "OUTPUT.TXT"
+    screen_file = output_dir / "SCREEN.TXT"
+
+    output_content = ""
+    if output_file.exists():
+        output_content = output_file.read_text(
+            encoding="latin-1", errors="replace"
+        )
+
+    screen_content = ""
+    if screen_file.exists():
+        screen_content = screen_file.read_text(
+            encoding="latin-1", errors="replace"
+        )
+        screen_content = "\n".join(
+            line.rstrip() for line in screen_content.splitlines()
+        )
+
+    # Include screen content in output
+    if screen_content:
+        output_content += "\n\n=== VIDEO BUFFER ===\n" + screen_content
+
+    # Parse exit code
+    exit_code = None
+    match = re.search(r"test_init returned: (\d+)", output_content)
+    if match:
+        exit_code = int(match.group(1))
+
+    # Check for success
+    success_indicators = ["TEST PASSED", "D32 Ready", "In 16-bit PM"]
+    success = any(ind in output_content for ind in success_indicators)
+
+    return TestResult(
+        success=success,
+        output=output_content,
+        exit_code=exit_code,
+        duration_ms=duration,
+    )
+
+
 def run_tsr_test(
     timeout: int = 30,
     output_dir: Path | None = None,
@@ -762,6 +957,11 @@ def main() -> int:
         dest="bridge_progs",
         help="Program to run after TSR install (can specify multiple)",
     )
+    parser.add_argument(
+        "--init-test",
+        action="store_true",
+        help="Test new d32 init (test_init.com with RUNTIME.BIN)",
+    )
 
     args = parser.parse_args()
 
@@ -825,6 +1025,29 @@ def main() -> int:
             return 0
         else:
             print(f"✗ TSR test failed ({result.duration_ms}ms)")
+            return 1
+
+    # Init test mode (new architecture)
+    if args.init_test:
+        print("Testing D32 init (new architecture)...")
+        if args.visible:
+            print("(Running with visible DOSBox window - close window when done)")
+        print("-" * 40)
+
+        result = run_init_test(
+            timeout=args.timeout,
+            output_dir=args.output_dir,
+            headless=not args.visible,
+        )
+
+        print(result.output)
+        print("-" * 40)
+
+        if result.success:
+            print(f"✓ Init test passed ({result.duration_ms}ms)")
+            return 0
+        else:
+            print(f"✗ Init test failed ({result.duration_ms}ms)")
             return 1
 
     # Bridge test mode

@@ -44,6 +44,9 @@ NASM = nasm
 NASMFLAGS_BIN = -f bin
 NASMFLAGS_ELF = -f elf32
 
+# Object copy (for flat binary conversion)
+OBJCOPY := $(shell which x86_64-elf-objcopy i386-elf-objcopy i686-elf-objcopy gobjcopy objcopy 2>/dev/null | head -1)
+
 # Directories
 RT_DIR = rt
 TOOLS_DIR = tools
@@ -77,7 +80,7 @@ $(BUILD_DIR)/d32pack: $(TOOLS_DIR)/d32pack.c $(INCLUDE_DIR)/d32.h | $(BUILD_DIR)
 # Runtime - d32load.com and RUNTIME.D32
 # ============================================================================
 
-runtime: $(BUILD_DIR)/d32load.com $(BUILD_DIR)/RUNTIME.D32
+runtime: $(BUILD_DIR)/d32load.com $(BUILD_DIR)/RUNTIME.D32 $(BUILD_DIR)/RUNTIME.BIN $(BUILD_DIR)/d32lib.obj
 
 # Real mode stub (COM file)
 $(BUILD_DIR)/d32load.com: $(RT_DIR)/rmstub.asm $(INCLUDE_DIR)/d32defs.inc | $(BUILD_DIR)
@@ -121,10 +124,22 @@ $(BUILD_DIR)/RUNTIME.D32: $(BUILD_DIR)/runtime_linked.o $(BUILD_DIR)/d32pack
 	$(BUILD_DIR)/d32pack $< -o $@ -e _runtime_main
 
 # ============================================================================
+# RUNTIME.BIN - Flat binary at fixed address (new architecture)
+# ============================================================================
+
+# Link at fixed address 0x400000 for flat binary output
+$(BUILD_DIR)/runtime_flat.elf: $(RUNTIME_OBJS) $(RT_DIR)/runtime_flat.ld
+	$(CROSS_LD) $(CROSS_LDFLAGS) -T $(RT_DIR)/runtime_flat.ld -o $@ $(RUNTIME_OBJS)
+
+# Convert to flat binary
+$(BUILD_DIR)/RUNTIME.BIN: $(BUILD_DIR)/runtime_flat.elf
+	$(OBJCOPY) -O binary $< $@
+
+# ============================================================================
 # Examples
 # ============================================================================
 
-examples: $(BUILD_DIR)/simple.d32 $(BUILD_DIR)/hello.d32 $(BUILD_DIR)/mathlib.d32 $(BUILD_DIR)/caller.com $(BUILD_DIR)/testint.com $(BUILD_DIR)/loadtest.com
+examples: $(BUILD_DIR)/simple.d32 $(BUILD_DIR)/hello.d32 $(BUILD_DIR)/mathlib.d32 $(BUILD_DIR)/caller.com $(BUILD_DIR)/testint.com $(BUILD_DIR)/loadtest.com $(BUILD_DIR)/test_init.com
 
 # Compile simple example (no libc dependencies)
 $(BUILD_DIR)/simple.o: $(EXAMPLES_DIR)/simple.c | $(BUILD_DIR)
@@ -143,7 +158,14 @@ $(BUILD_DIR)/hello.d32: $(BUILD_DIR)/hello.o $(BUILD_DIR)/d32pack
 	$(BUILD_DIR)/d32pack $< -o $@ -e _main
 
 # ============================================================================
-# Bridge Examples (TSR mode demonstration)
+# D32 Library (linkable 16-bit library for RM programs)
+# ============================================================================
+
+$(BUILD_DIR)/d32lib.obj: $(RT_DIR)/d32lib.asm $(INCLUDE_DIR)/d32lib.inc | $(BUILD_DIR)
+	$(NASM) -f obj -I$(INCLUDE_DIR)/ -o $@ $<
+
+# ============================================================================
+# Bridge Examples (library mode demonstration)
 # ============================================================================
 
 # Compile mathlib library (no _main entry point)
@@ -164,6 +186,10 @@ $(BUILD_DIR)/testint.com: $(EXAMPLES_DIR)/testint.asm | $(BUILD_DIR)
 
 # Library load test
 $(BUILD_DIR)/loadtest.com: $(EXAMPLES_DIR)/loadtest.asm | $(BUILD_DIR)
+	$(NASM) -f bin -o $@ $<
+
+# D32 library initialization test
+$(BUILD_DIR)/test_init.com: $(EXAMPLES_DIR)/test_init.asm | $(BUILD_DIR)
 	$(NASM) -f bin -o $@ $<
 
 # ============================================================================
@@ -209,7 +235,7 @@ $(BUILD_DIR)/vdump.com: dosbox/vdump.asm | $(BUILD_DIR)
 # DOSBox Testing
 # ============================================================================
 
-.PHONY: test test-visible test-tsr test-tsr-visible test-bridge test-bridge-visible
+.PHONY: test test-visible test-tsr test-tsr-visible test-bridge test-bridge-visible test-lib test-lib-visible
 test: all $(BUILD_DIR)/vdump.com
 	python3 dosbox/test.py hello.d32
 
@@ -223,9 +249,23 @@ test-tsr: all $(BUILD_DIR)/vdump.com
 test-tsr-visible: all $(BUILD_DIR)/vdump.com
 	python3 dosbox/test.py --tsr --visible
 
+# New architecture init test
+test-init: $(BUILD_DIR)/test_init.com $(BUILD_DIR)/RUNTIME.BIN $(BUILD_DIR)/vdump.com
+	python3 dosbox/test.py --init-test
+
+test-init-visible: $(BUILD_DIR)/test_init.com $(BUILD_DIR)/RUNTIME.BIN $(BUILD_DIR)/vdump.com
+	python3 dosbox/test.py --init-test --visible
+
 # Bridge testing (TSR + caller.com + mathlib.d32)
 test-bridge: all $(BUILD_DIR)/vdump.com
 	python3 dosbox/test.py --bridge
 
 test-bridge-visible: all $(BUILD_DIR)/vdump.com
 	python3 dosbox/test.py --bridge --visible
+
+# Library mode testing
+test-lib: all $(BUILD_DIR)/test_init.com $(BUILD_DIR)/vdump.com
+	python3 dosbox/test.py --lib-test test_init.com
+
+test-lib-visible: all $(BUILD_DIR)/test_init.com $(BUILD_DIR)/vdump.com
+	python3 dosbox/test.py --lib-test test_init.com --visible
