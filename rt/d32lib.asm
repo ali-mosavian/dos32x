@@ -196,7 +196,7 @@ d32_init:
 ; ============================================================================
 ; d32_load - Load a D32 Library
 ;
-; Parameters: DX = filename pointer (null-terminated)
+; Parameters: DX = filename pointer (null-terminated, in caller's DS)
 ; Returns: AX = handle (1+) or 0 on error
 ; ============================================================================
 
@@ -204,32 +204,72 @@ d32_load:
     push bp
     mov bp, sp
     push bx
+    push cx
     push si
     push di
+    push es
     
     DEBUG_PUTS msg_serial_load
-    DEBUG_PUTC '{'
     
     ; Check initialized
     cmp byte [cs:d32_initialized], 1
     jne .not_init
     
-    DEBUG_PUTC 'i'
+    ; Copy filename to transfer buffer
+    ; Source: DS:DX (caller's data segment)
+    ; Dest: xfer_segment:0
+    mov si, dx                          ; SI = filename offset
+    mov ax, [cs:xfer_segment]
+    mov es, ax
+    xor di, di                          ; DI = 0 (dest offset in xfer)
+    mov cx, 127                         ; Max filename length
     
-    ; For now, return fake handle = 1 since runtime isn't actually loaded yet
-    ; TODO: Once file I/O is implemented in load_runtime_bin, enable real loading
-    mov ax, 1
+.copy_name:
+    lodsb                               ; Load from DS:SI
+    stosb                               ; Store to ES:DI
+    test al, al                         ; Check for null terminator
+    jz .copy_done
+    loop .copy_name
+    xor al, al                          ; Force null termination
+    stosb
+    
+.copy_done:
+    ; Set up call descriptor for rt_load_library(filename)
+    mov dword [cs:call_desc.func_offset], RT_LOAD_LIBRARY
+    mov dword [cs:call_desc.arg_count], 1
+    mov eax, [cs:xfer_linear]
+    mov [cs:call_desc.args], eax
+    
+    ; Call the runtime function
+    call call_runtime_func
+    test ax, ax
+    jnz .call_failed
+    
+    ; Get result (library handle)
+    mov eax, [cs:call_desc.result]
+    
+    DEBUG_PUTS msg_serial_load_result
+    DEBUG_HEX16 ax
+    DEBUG_CRLF
+    
     jmp .done
 
 .not_init:
-    DEBUG_PUTC 'n'
-    ; Return 0 to indicate error
+    DEBUG_PUTS msg_serial_err
+    DEBUG_PUTS msg_not_init
+    xor ax, ax
+    jmp .done
+    
+.call_failed:
+    DEBUG_PUTS msg_serial_err
+    DEBUG_PUTS msg_call_fail
     xor ax, ax
     
 .done:
-    DEBUG_PUTC '}'
+    pop es
     pop di
     pop si
+    pop cx
     pop bx
     pop bp
     ret
@@ -2062,6 +2102,12 @@ msg_serial_load:        db "[D32] d32_load() called", 13, 10, 0
 msg_serial_getfunc:     db "[D32] d32_get_func() called", 13, 10, 0
 msg_serial_stub:        db "[D32] Returning stub function at ", 0
 msg_serial_err:         db "[D32] ERROR: ", 0
+msg_serial_load_result: db "[D32] Library loaded, handle=", 0
+msg_serial_func_result: db "[D32] Callback allocated: ", 0
+msg_not_init:           db "not initialized", 13, 10, 0
+msg_call_fail:          db "runtime call failed", 13, 10, 0
+msg_func_not_found:     db "function not found", 13, 10, 0
+msg_cb_alloc_fail:      db "callback alloc failed", 13, 10, 0
 
 ; Runtime loading messages
 msg_serial_load_rt:     db "[D32] Loading RUNTIME.BIN...", 13, 10, 0
