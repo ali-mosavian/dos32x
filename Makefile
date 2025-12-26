@@ -96,6 +96,9 @@ $(BUILD_DIR)/dossys.o: $(RT_DIR)/dossys.c | $(BUILD_DIR)
 $(BUILD_DIR)/dossys_asm.o: $(RT_DIR)/dossys_asm.asm | $(BUILD_DIR)
 	$(NASM) $(NASMFLAGS_ELF) -o $@ $<
 
+$(BUILD_DIR)/thunk.o: $(RT_DIR)/thunk.asm | $(BUILD_DIR)
+	$(NASM) $(NASMFLAGS_ELF) -o $@ $<
+
 # Libc components
 $(BUILD_DIR)/string.o: $(LIBC_DIR)/string.c | $(BUILD_DIR)
 	$(CROSS_CC) $(CROSS_CFLAGS) -c -o $@ $<
@@ -110,6 +113,7 @@ $(BUILD_DIR)/malloc.o: $(LIBC_DIR)/malloc.c | $(BUILD_DIR)
 RUNTIME_OBJS = $(BUILD_DIR)/runtime_main.o \
                $(BUILD_DIR)/dossys.o \
                $(BUILD_DIR)/dossys_asm.o \
+               $(BUILD_DIR)/thunk.o \
                $(BUILD_DIR)/string.o \
                $(BUILD_DIR)/stdio.o \
                $(BUILD_DIR)/malloc.o

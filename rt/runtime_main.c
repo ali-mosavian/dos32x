@@ -833,15 +833,41 @@ uint32_t rt_get_export(uint32_t handle, const char *name) {
     return d32_get_export(handle, name);
 }
 
-/* Callback table */
+/* External callback functions from thunk.asm (with underscore names) */
+extern int _d32_register_callback(void *func, int arg_count);
+extern void _d32_unregister_callback(int index);
+extern int _rm_alloc_callback(void *pm_proc, void *regs, 
+                               uint16_t *seg_out, uint16_t *off_out);
+extern int _rm_free_callback(uint16_t seg, uint16_t off);
+extern void _pm_callback_handler(void);
+
+/* Wrapper macros for cleaner code */
+#define d32_register_callback   _d32_register_callback
+#define d32_unregister_callback _d32_unregister_callback
+#define rm_alloc_callback       _rm_alloc_callback
+#define rm_free_callback        _rm_free_callback
+#define pm_callback_handler     _pm_callback_handler
+
+/* Real mode register structure for DPMI callbacks */
+typedef struct {
+    uint32_t edi, esi, ebp, reserved;
+    uint32_t ebx, edx, ecx, eax;
+    uint16_t flags, es, ds, fs, gs;
+    uint16_t ip, cs, sp, ss;
+} rm_regs_t;
+
+/* Callback tracking for rm_free_callback */
 #define MAX_CALLBACKS 64
 static struct {
-    uint32_t func_addr;
-    uint32_t arg_count;
-    uint16_t rm_seg;
-    uint16_t rm_off;
-} callback_table[MAX_CALLBACKS];
-static int callback_count = 0;
+    int registered;     /* Is this slot in use? */
+    int cb_index;       /* Index in thunk.asm callback table */
+    uint16_t rm_seg;    /* Real mode segment */
+    uint16_t rm_off;    /* Real mode offset */
+} callback_tracking[MAX_CALLBACKS];
+static int tracking_count = 0;
+
+/* Static register structure for callback allocation */
+static rm_regs_t callback_regs;
 
 /*
  * rt_alloc_callback - Allocate a DPMI callback for a function
@@ -855,27 +881,86 @@ static int callback_count = 0;
  *                    or 0 on error
  */
 uint32_t rt_alloc_callback(uint32_t func_addr, uint32_t arg_count) {
-    if (callback_count >= MAX_CALLBACKS) {
+    if (tracking_count >= MAX_CALLBACKS) {
         dos_puts("Error: Too many callbacks\r\n");
         return 0;
     }
     
-    /* Store callback info */
-    int idx = callback_count++;
-    callback_table[idx].func_addr = func_addr;
-    callback_table[idx].arg_count = arg_count;
+    /* Register the function in the callback table (thunk.asm) */
+    int cb_idx = d32_register_callback((void *)func_addr, (int)arg_count);
+    if (cb_idx < 0) {
+        dos_puts("Error: Failed to register callback\r\n");
+        return 0;
+    }
     
-    /* TODO: Allocate real DPMI callback via rm_alloc_callback */
-    /* For now, return a placeholder that indicates the index */
-    dos_puts("rt_alloc_callback: func=");
+    /* Initialize register structure */
+    memset(&callback_regs, 0, sizeof(callback_regs));
+    
+    /* Allocate DPMI real mode callback */
+    uint16_t rm_seg, rm_off;
+    int result = rm_alloc_callback(
+        (void *)pm_callback_handler,  /* Our PM handler */
+        &callback_regs,                /* Register structure */
+        &rm_seg,
+        &rm_off
+    );
+    
+    if (result != 0) {
+        dos_puts("Error: DPMI callback allocation failed\r\n");
+        d32_unregister_callback(cb_idx);
+        return 0;
+    }
+    
+    /* Track this callback for later cleanup */
+    int track_idx = tracking_count++;
+    callback_tracking[track_idx].registered = 1;
+    callback_tracking[track_idx].cb_index = cb_idx;
+    callback_tracking[track_idx].rm_seg = rm_seg;
+    callback_tracking[track_idx].rm_off = rm_off;
+    
+    dos_puts("Callback allocated: ");
     print_hex(func_addr);
-    dos_puts(" args=");
-    print_dec(arg_count);
-    dos_puts(" idx=");
-    print_dec(idx);
-    dos_puts("\r\n");
+    dos_puts(" -> ");
+    print_hex(rm_seg);
+    dos_puts(":");
+    print_hex(rm_off);
+    dos_puts(" (idx=");
+    print_dec(cb_idx);
+    dos_puts(")\r\n");
     
-    /* Return placeholder - will be replaced with actual DPMI callback */
-    return 0;
+    /* Return packed SEG:OFF */
+    return ((uint32_t)rm_seg << 16) | rm_off;
+}
+
+/*
+ * rt_free_callback - Free a previously allocated callback
+ *
+ * @param packed_addr   Packed SEG:OFF returned by rt_alloc_callback
+ * @return              0 on success, -1 on error
+ */
+int rt_free_callback(uint32_t packed_addr) {
+    uint16_t rm_seg = (uint16_t)(packed_addr >> 16);
+    uint16_t rm_off = (uint16_t)(packed_addr & 0xFFFF);
+    
+    /* Find this callback in our tracking table */
+    for (int i = 0; i < tracking_count; i++) {
+        if (callback_tracking[i].registered &&
+            callback_tracking[i].rm_seg == rm_seg &&
+            callback_tracking[i].rm_off == rm_off) {
+            
+            /* Free the DPMI callback */
+            rm_free_callback(rm_seg, rm_off);
+            
+            /* Unregister from the callback table */
+            d32_unregister_callback(callback_tracking[i].cb_index);
+            
+            /* Mark slot as free */
+            callback_tracking[i].registered = 0;
+            
+            return 0;
+        }
+    }
+    
+    return -1;  /* Not found */
 }
 
