@@ -8,8 +8,10 @@ build/
 dosbox/outputs/
 dosbox/CWSDPMI.EXE
 
-# Generated diagrams
+# Generated diagrams (test screenshots)
 *.png
+# But allow documentation diagrams
+!docs/diagrams/*.png
 
 # Editor/IDE
 .vscode/
