@@ -43,20 +43,73 @@ def capture_dosbox_window(output_dir: Path) -> Path | None:
     screenshot_path = output_dir / "crash_screenshot.png"
     
     try:
-        # Capture entire screen (simple, reliable)
-        # -x = no sound, -t png = PNG format
-        subprocess.run(
-            ["screencapture", "-x", "-t", "png", str(screenshot_path)],
-            capture_output=True,
-            timeout=5,
-            check=False,
-        )
+        # Try to find DOSBox window ID first
+        window_id = _find_dosbox_window_id()
+        
+        if window_id:
+            # Capture specific window: -l <window_id>
+            # -x = no sound, -t png = PNG format, -o = no shadow
+            subprocess.run(
+                ["screencapture", "-x", "-o", "-l", str(window_id), str(screenshot_path)],
+                capture_output=True,
+                timeout=5,
+                check=False,
+            )
+        else:
+            # Fallback: capture entire screen
+            subprocess.run(
+                ["screencapture", "-x", "-t", "png", str(screenshot_path)],
+                capture_output=True,
+                timeout=5,
+                check=False,
+            )
         
         if screenshot_path.exists() and screenshot_path.stat().st_size > 0:
             return screenshot_path
             
     except Exception as e:
         print(f"Screenshot capture failed: {e}")
+    
+    return None
+
+
+def _find_dosbox_window_id() -> int | None:
+    """Find DOSBox/DOSBox-X window ID using macOS window list.
+    
+    Uses CGWindowListCopyWindowInfo via Swift snippet to avoid pyobjc dependency.
+    Returns window ID if found, None otherwise.
+    """
+    # Swift snippet to get DOSBox window ID
+    swift_code = '''
+import Cocoa
+let options = CGWindowListOption(arrayLiteral: .optionOnScreenOnly)
+if let windowList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] {
+    for window in windowList {
+        if let owner = window[kCGWindowOwnerName as String] as? String,
+           owner.lowercased().contains("dosbox") {
+            if let windowID = window[kCGWindowNumber as String] as? Int {
+                print(windowID)
+                exit(0)
+            }
+        }
+    }
+}
+'''
+    
+    try:
+        result = subprocess.run(
+            ["swift", "-e", swift_code],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        
+        if result.returncode == 0 and result.stdout.strip():
+            return int(result.stdout.strip())
+            
+    except (subprocess.TimeoutExpired, ValueError):
+        pass
     
     return None
 

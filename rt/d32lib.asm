@@ -23,6 +23,16 @@
 
 [BITS 16]
 
+; ============================================================================
+; Debug Output Configuration
+; ============================================================================
+
+; Define D32_DEBUG to enable serial debug output
+; Comment out this line to disable all debug output
+%define D32_DEBUG
+
+%include "debug16.asm"
+
 ; Export public symbols
 global d32_init
 global d32_load
@@ -61,8 +71,7 @@ d32_init:
     push di
     
     ; Serial: announce entry
-    mov si, msg_serial_init
-    call serial_puts
+    DEBUG_PUTS msg_serial_init
     
     ; Check if already initialized
     cmp byte [cs:d32_initialized], 1
@@ -78,8 +87,7 @@ d32_init:
     call print_string_bios
     
     ; Serial: DPMI detected
-    mov si, msg_serial_dpmi_ok
-    call serial_puts
+    DEBUG_PUTS msg_serial_dpmi_ok
     
     ; Allocate DPMI private data if needed
     mov si, msg_dbg_alloc
@@ -93,8 +101,7 @@ d32_init:
     call print_string_bios
     
     ; Serial: entering PM
-    mov si, msg_serial_pm_enter
-    call serial_puts
+    DEBUG_PUTS msg_serial_pm_enter
     
     call enter_pm
     test ax, ax
@@ -107,64 +114,47 @@ d32_init:
     mov [cs:pm_ss], ss
     
     ; Serial: PM entered, report selectors
-    mov si, msg_serial_pm_ok
-    call serial_puts
-    mov al, 'C'
-    call serial_putchar
-    mov al, 'S'
-    call serial_putchar
-    mov al, '='
-    call serial_putchar
-    mov ax, cs
-    call serial_hex_word
-    mov al, ' '
-    call serial_putchar
-    mov al, 'D'
-    call serial_putchar
-    mov al, 'S'
-    call serial_putchar
-    mov al, '='
-    call serial_putchar
-    mov ax, ds
-    call serial_hex_word
-    call serial_crlf
+    DEBUG_PUTS msg_serial_pm_ok
+    DEBUG_VAL "CS", cs
+    DEBUG_VAL "DS", ds
+    DEBUG_CRLF
     
-    mov al, '1'
-    call debug_char
+    DEBUG_PUTC '1'
     
     ; Set up flat 32-bit selectors
     call setup_flat_selectors
     test ax, ax
     jnz .error_sel
     
-    mov al, '2'
-    call debug_char
+    DEBUG_PUTC '2'
     
     ; Allocate transfer buffer
     call alloc_xfer_buffer
     test ax, ax
     jnz .error_mem
     
-    mov al, '3'
-    call debug_char
+    DEBUG_PUTC '3'
     
     ; Allocate extended memory
     call alloc_ext_memory
     test ax, ax
     jnz .error_mem
     
-    mov al, '4'
-    call debug_char
+    DEBUG_PUTC '4'
     
     ; Load RUNTIME.BIN
     call load_runtime_bin
     test ax, ax
     jnz .error_load
     
-    mov al, '5'
-    call debug_char
+    DEBUG_PUTC '5'
     
-    ; Mark initialized (minimal - skip runtime init call for now)
+    ; Initialize the 32-bit runtime
+    call init_runtime
+    test ax, ax
+    jnz .error_init
+    
+    ; Mark initialized
     mov byte [cs:d32_initialized], 1
     
 .success:
@@ -217,19 +207,14 @@ d32_load:
     push si
     push di
     
-    ; Serial debug
-    mov si, msg_serial_load
-    call serial_puts
-    
-    mov al, '{'
-    call debug_char
+    DEBUG_PUTS msg_serial_load
+    DEBUG_PUTC '{'
     
     ; Check initialized
     cmp byte [cs:d32_initialized], 1
     jne .not_init
     
-    mov al, 'i'
-    call debug_char
+    DEBUG_PUTC 'i'
     
     ; For now, return fake handle = 1 since runtime isn't actually loaded yet
     ; TODO: Once file I/O is implemented in load_runtime_bin, enable real loading
@@ -237,17 +222,12 @@ d32_load:
     jmp .done
 
 .not_init:
-    mov al, 'n'
-    call debug_char
+    DEBUG_PUTC 'n'
     ; Return 0 to indicate error
     xor ax, ax
     
 .done:
-    ; Don't clobber AX - it's the return value
-    push ax
-    mov al, '}'
-    call debug_char
-    pop ax
+    DEBUG_PUTC '}'
     pop di
     pop si
     pop bx
@@ -270,19 +250,14 @@ d32_get_func:
     push si
     push di
     
-    ; Serial debug
-    mov si, msg_serial_getfunc
-    call serial_puts
-    
-    mov al, '<'
-    call debug_char
+    DEBUG_PUTS msg_serial_getfunc
+    DEBUG_PUTC '<'
     
     ; Check initialized
     cmp byte [cs:d32_initialized], 1
     jne .not_init
     
-    mov al, 'g'
-    call debug_char
+    DEBUG_PUTC 'g'
     
     ; For now, return a fake stub function pointer
     ; TODO: Once runtime is loaded, enable real export lookup
@@ -291,35 +266,21 @@ d32_get_func:
     mov dx, [cs:pm_cs]
     
     ; Serial: report the returned address
-    push ax
-    push dx
-    mov si, msg_serial_stub
-    call serial_puts
-    mov ax, dx                  ; Segment
-    call serial_hex_word
-    mov al, ':'
-    call serial_putchar
-    pop dx
-    pop ax
-    push ax
-    call serial_hex_word        ; Offset
-    call serial_crlf
-    pop ax
+    DEBUG_PUTS msg_serial_stub
+    DEBUG_HEX16 dx
+    DEBUG_PUTC ':'
+    DEBUG_HEX16 ax
+    DEBUG_CRLF
     
     jmp .done
 
 .not_init:
-    mov al, 'n'
-    call debug_char
+    DEBUG_PUTC 'n'
     xor ax, ax
     xor dx, dx
     
 .done:
-    ; Don't use debug_char here - it clobbers AX which is return value!
-    push ax
-    mov al, '>'
-    call debug_char
-    pop ax
+    DEBUG_PUTC '>'
     pop di
     pop si
     pop bp
@@ -425,16 +386,17 @@ debug_char:
     ret
 
 ; ============================================================================
-; Serial Port Debug Output (from debug16.asm)
+; Serial Port Debug Output (legacy aliases)
 ; ============================================================================
-%include "debug16.asm"
 
-; Aliases for backward compatibility with existing code
+; Aliases for backward compatibility with existing code (only if D32_DEBUG)
+%ifdef D32_DEBUG
 serial_putchar  equ _debug16_putc
 serial_puts     equ _debug16_puts
 serial_hex_byte equ _debug16_hex8
 serial_hex_word equ _debug16_hex16
 serial_crlf     equ _debug16_crlf
+%endif
 
 ; ============================================================================
 ; Combined debug output (both screen and serial)
@@ -721,6 +683,40 @@ alloc_ext_memory:
     mov [cs:ext_mem_handle], di
     mov [cs:ext_mem_handle+2], si
     
+    ; Create a selector for this memory block
+    ; DPMI 0x0000: Allocate selector
+    mov ax, 0x0000
+    mov cx, 1
+    int 0x31
+    jc .fail
+    mov [cs:ext_mem_sel], ax
+    
+    ; DPMI 0x0007: Set selector base address
+    mov ax, 0x0007
+    mov bx, [cs:ext_mem_sel]
+    mov cx, [cs:ext_mem_addr+2]     ; High word of linear address
+    mov dx, [cs:ext_mem_addr]       ; Low word of linear address
+    int 0x31
+    jc .fail
+    
+    ; DPMI 0x0008: Set selector limit (heap_size_actual - 1)
+    mov eax, [cs:heap_size_actual]
+    dec eax                         ; Limit = size - 1
+    mov dx, ax                      ; Low word
+    shr eax, 16
+    mov cx, ax                      ; High word
+    mov ax, 0x0008
+    mov bx, [cs:ext_mem_sel]
+    int 0x31
+    jc .fail
+    
+    ; DPMI 0x0009: Set access rights (32-bit data, writable)
+    mov ax, 0x0009
+    mov bx, [cs:ext_mem_sel]
+    mov cx, 0xC0F3                  ; 32-bit, present, DPL 3, data, writable
+    int 0x31
+    jc .fail
+    
     xor ax, ax
     jmp .done
 
@@ -778,15 +774,132 @@ load_runtime_bin:
     push si
     push di
     
-    mov al, 'L'
-    call debug_char
+    DEBUG_PUTS msg_serial_load_rt
+    DEBUG_PUTC 'L'
     
-    ; For now, just set runtime_base to ext_mem_addr and return success
-    ; Full file loading not yet implemented (needs DPMI 0x0300 for file I/O)
+    ; Step 1: Copy "RUNTIME.BIN" to xfer buffer
+    ; Use DS-relative copy since we're in 16-bit PM with DS pointing to our data
+    push ds
+    push es
+    
+    ; Set up DS to point to transfer buffer using selector
+    mov ax, [cs:xfer_selector]
+    mov es, ax
+    xor di, di                      ; ES:DI = xfer buffer at offset 0
+    
+    ; Source is DS:runtime_filename (DS already points to our data)
+    mov si, runtime_filename
+    
+    ; Copy filename to xfer buffer
+    mov cx, 12                      ; "RUNTIME.BIN" + null = 12 bytes
+.copy_fname:
+    lodsb
+    stosb
+    loop .copy_fname
+    
+    pop es
+    pop ds
+    
+    ; Debug: print what's in xfer buffer
+    DEBUG_PUTS msg_dbg_fname
+%ifdef D32_DEBUG
+    ; Read first 12 bytes from xfer using selector
+    push ds
+    mov ax, [cs:xfer_selector]
+    mov ds, ax
+    xor si, si
+.print_fname:
+    lodsb
+    test al, al
+    jz .fname_done
+    call _debug16_putc
+    jmp .print_fname
+.fname_done:
+    pop ds
+%endif
+    DEBUG_CRLF
+    
+    DEBUG_PUTC 'o'
+    
+    ; Step 2: Open file
+    call open_file_16
+    cmp ax, -1
+    je .fail_open
+    mov [cs:rt_file_handle], ax
+    
+    DEBUG_PUTS msg_serial_opened
+    DEBUG_HEX16 ax
+    DEBUG_CRLF
+    
+    DEBUG_PUTC 's'
+    
+    ; Step 3: Get file size
+    mov bx, [cs:rt_file_handle]
+    call get_file_size_16
+    cmp ax, -1
+    je .fail_size
+    mov [cs:rt_file_size], ax
+    mov [cs:rt_file_size+2], dx
+    
+    DEBUG_PUTS msg_serial_size
+    DEBUG_HEX16 dx
+    DEBUG_HEX16 ax
+    DEBUG_CRLF
+    
+    DEBUG_PUTC 'r'
+    
+    ; Step 4: Read file into extended memory
+    ; EDI = flat 32-bit destination address
+    mov bx, [cs:rt_file_handle]
+    mov cx, [cs:rt_file_size]       ; Low word
+    mov dx, [cs:rt_file_size+2]     ; High word
+    mov edi, [cs:ext_mem_addr]      ; 32-bit destination address
+    
+    call read_file_16
+    cmp ax, -1
+    je .fail_read
+    
+    ; Serial: bytes read
+    DEBUG_PUTS msg_serial_read
+    DEBUG_HEX16 dx
+    DEBUG_HEX16 ax
+    DEBUG_CRLF
+    
+    DEBUG_PUTC 'c'
+    
+    ; Step 5: Close file
+    mov bx, [cs:rt_file_handle]
+    call close_file_16
+    
+    ; Set runtime_base
     mov eax, [cs:ext_mem_addr]
     mov [cs:runtime_base], eax
     
+    DEBUG_PUTS msg_serial_rt_ok
+    
     xor ax, ax
+    jmp .done
+
+.fail_open:
+    DEBUG_PUTS msg_serial_fail_open
+    DEBUG_PUTC 'O'
+    mov ax, 1
+    jmp .done
+    
+.fail_size:
+    DEBUG_PUTS msg_serial_fail_size
+    mov bx, [cs:rt_file_handle]
+    call close_file_16
+    DEBUG_PUTC 'S'
+    mov ax, 2
+    jmp .done
+    
+.fail_read:
+    DEBUG_PUTS msg_serial_fail_read
+    mov bx, [cs:rt_file_handle]
+    call close_file_16
+    DEBUG_PUTC 'R'
+    mov ax, 3
 
 .done:
     pop di
@@ -795,6 +908,10 @@ load_runtime_bin:
     pop cx
     pop bx
     ret
+
+; Temp storage for runtime loading
+rt_file_handle: dw 0
+rt_file_size:   dd 0
 
 ; ============================================================================
 ; Internal: Call runtime _start
@@ -807,57 +924,306 @@ init_runtime:
     push si
     push di
     
+    ; Save the runtime base
+    mov eax, [cs:ext_mem_addr]
+    mov [cs:runtime_base], eax
+    
     ; Save 16-bit state
     mov [cs:saved_sp], sp
     mov [cs:saved_ss], ss
     
-    ; Switch to 32-bit
+    ; Calculate all linear addresses BEFORE switching to flat selectors
+    ; (Need DPMI calls which require normal selectors)
+    
+    ; Get CS base using DPMI 0x0006
+    mov ax, 0x0006
+    mov bx, [cs:pm_cs]
+    int 0x31                        ; CX:DX = linear base of CS
+    jc .fail
+    
+    ; Save CS linear base
+    movzx eax, cx
+    shl eax, 16
+    mov ax, dx
+    mov [cs:cs_linear_base], eax
+    
+    ; Linear address of trampoline = base + trampoline_32
+    add eax, trampoline_32
+    mov [cs:trampoline_linear], eax
+    
+    ; Return offset (within our code segment, not linear address!)
+    ; For retf, we need the offset within pm_cs, which is just .return_from_32
+    mov eax, .return_from_32
+    mov [cs:return_linear], eax
+    
+    ; Now switch to flat data segments
     mov ax, [cs:flat_ds]
     mov ds, ax
     mov es, ax
     mov ss, ax
     
-    ; Use allocated memory for stack (at top)
+    ; Set up 32-bit stack at top of allocated memory
     mov eax, [cs:ext_mem_addr]
     add eax, [cs:heap_size_actual]
     sub eax, 0x100
     mov esp, eax
     
-    ; Calculate heap_base: ext_mem_addr + file_size (skip runtime code)
-    ; For now, use a fixed offset after the runtime (assume 64KB for runtime)
-    mov eax, [cs:ext_mem_addr]
-    add eax, 0x10000                ; 64KB for runtime, heap starts after
+    ; Stack layout for trampoline (pushed in reverse order):
+    ; [esp+0]  = flat_cs         (target for our retf)
+    ; [esp+4]  = trampoline_linear
+    ; [esp+8]  = pm_cs           (return selector)
+    ; [esp+12] = return_linear   (return offset)
+    ; [esp+16] = runtime_base
+    ; [esp+20] = heap_base
+    ; [esp+24] = heap_size
+    
+    ; Push heap_size
     push dword [cs:heap_size_actual]
-    push eax                        ; heap_base
     
-    ; Call _start at ext_mem_addr (runtime loaded there)
+    ; Push heap_base = ext_mem_addr + 64KB
     mov eax, [cs:ext_mem_addr]
-    add eax, RT_START               ; _start offset in runtime
-    call eax
-    add esp, 8
+    add eax, 0x10000
+    push eax
     
-    ; Save result
-    mov [cs:init_result], eax
+    ; Push runtime_base
+    push dword [cs:ext_mem_addr]
     
-    ; Return to 16-bit
+    ; Push return address (for trampoline to retf back)
+    push dword [cs:return_linear]
+    movzx eax, word [cs:pm_cs]
+    push eax                        ; Push as dword for alignment
+    
+    ; Push target address (for our retf)
+    push dword [cs:trampoline_linear]
+    movzx eax, word [cs:flat_cs]
+    push eax                        ; Push as dword for alignment
+    
+    ; Debug: print 'J' before jump
+    push eax
+    push edx
+    mov edx, 0x3FD
+.wait_j:
+    in al, dx
+    test al, 0x20
+    jz .wait_j
+    mov edx, 0x3F8
+    mov al, 'J'
+    out dx, al
+    pop edx
+    pop eax
+    
+    ; Far jump via retf (will pop target from stack)
+    ; Note: retf expects [esp]=offset, [esp+4]=selector in 32-bit mode
+    ; But we pushed selector then offset... let me fix
+    ; Actually with o32 retf in 16-bit mode: pops 32-bit EIP then 16-bit CS
+    ; Our stack: [esp]=flat_cs(dword), [esp+4]=trampoline_linear
+    ; Need to swap!
+    pop eax                         ; flat_cs
+    pop ebx                         ; trampoline_linear
+    push eax                        ; Now: [esp]=flat_cs
+    push ebx                        ; Now: [esp]=trampoline_linear, [esp+4]=flat_cs
+    ; Wait, that's still wrong for retf which pops offset THEN selector
+    ; Let me think: retf pops EIP first, then CS
+    ; So we need: [esp]=offset, [esp+4]=selector
+    ; After my swap: [esp]=trampoline_linear(offset), [esp+4]=flat_cs(selector)
+    ; That's correct!
+    
+    o32 retf
+    
+.return_from_32:
+    ; Return here after trampoline does far return
+    ; NOTE: SS:ESP still points to extended memory!
+    ; Don't use stack until we restore SS:SP
+    
+    ; Debug without stack (clobbers AX, DX)
+    mov dx, 0x3FD
+.wait_z:
+    in al, dx
+    test al, 0x20
+    jz .wait_z
+    mov dx, 0x3F8
+    mov al, 'Z'
+    out dx, al
+    
+    ; Restore 16-bit segments and stack
     mov ax, [cs:pm_ds]
     mov ds, ax
     mov es, ax
-    mov ss, ax
-    mov sp, [cs:saved_sp]
     
-    mov ax, [cs:init_result]
+    ; Clear high bits of ESP before restoring SP
+    ; (In 16-bit mode, mov sp only sets low 16 bits!)
+    movzx esp, word [cs:saved_sp]
+    mov ss, ax                      ; SS must be set AFTER ESP is valid
     
-    ; Save the runtime base for later calls
-    mov eax, [cs:ext_mem_addr]
-    mov [cs:runtime_base], eax
+    ; EAX contains return value from _start
+    mov [cs:init_result], eax
     
+    xor ax, ax                      ; Success
+    jmp .done
+
+.fail:
+    mov ax, -1
+    
+.done:
     pop di
     pop si
     pop dx
     pop cx
     pop bx
     ret
+
+; ============================================================================
+; 32-bit Trampoline (executed with CS=flat_cs)
+; Stack on entry after retf jump:
+;   [esp+0]  = pm_cs (dword, return selector)
+;   [esp+4]  = return_linear (return offset)
+;   [esp+8]  = runtime_base
+;   [esp+12] = heap_base  
+;   [esp+16] = heap_size
+; ============================================================================
+[BITS 32]
+trampoline_32:
+    ; Debug: print '3' to confirm we're in 32-bit mode
+    push eax
+    push edx
+    mov edx, 0x3FD
+.wait_3:
+    in al, dx
+    test al, 0x20
+    jz .wait_3
+    mov edx, 0x3F8
+    mov al, '3'
+    out dx, al
+    pop edx
+    pop eax
+    
+    ; Get runtime_base from stack
+    mov eax, [esp+8]                ; runtime_base
+    add eax, RT_START               ; _start offset
+    
+    ; Debug: print 'A' and the address we'll call
+    push eax
+    push edx
+    mov edx, 0x3FD
+.wait_a:
+    in al, dx
+    test al, 0x20
+    jz .wait_a
+    mov edx, 0x3F8
+    mov al, 'A'
+    out dx, al
+    pop edx
+    pop eax
+    
+    ; Set up arguments for _start(heap_base, heap_size)
+    ; cdecl: push rightmost arg first
+    push dword [esp+16]             ; heap_size
+    push dword [esp+16]             ; heap_base (offset adjusted after first push)
+    
+    ; Debug: print 'B' before call
+    push eax
+    push edx
+    mov edx, 0x3FD
+.wait_b:
+    in al, dx
+    test al, 0x20
+    jz .wait_b
+    mov edx, 0x3F8
+    mov al, 'B'
+    out dx, al
+    pop edx
+    pop eax
+    
+    ; Call _start
+    call eax
+    add esp, 8                      ; Clean up arguments
+    
+    ; Debug: print 'R' if we returned from _start
+    push eax
+    push edx
+    mov edx, 0x3FD
+.wait_r:
+    in al, dx
+    test al, 0x20
+    jz .wait_r
+    mov edx, 0x3F8
+    mov al, 'R'
+    out dx, al
+    pop edx
+    pop eax
+    
+    ; Return value is in EAX - save it
+    mov ebx, eax
+    
+    ; Debug: print 'X' before return setup
+    push eax
+    push edx
+    mov edx, 0x3FD
+.wait_x:
+    in al, dx
+    test al, 0x20
+    jz .wait_x
+    mov edx, 0x3F8
+    mov al, 'X'
+    out dx, al
+    pop edx
+    pop eax
+    
+    ; Return to 16-bit code
+    ; Stack is now: [esp+0]=pm_cs, [esp+4]=return_linear, [esp+8]=runtime_base, ...
+    ; (args were cleaned up, debug pushes were popped)
+    ; For o32 retf we need: [esp]=32-bit offset, [esp+4]=32-bit selector
+    mov ecx, [esp+4]                ; return_linear (offset)
+    mov edx, [esp+0]                ; pm_cs (selector)
+    
+    ; Debug: print return values
+    ; Print low byte of selector (should be 0x87)
+    push eax
+    push edx
+    mov eax, edx
+    and al, 0x0F
+    add al, '0'
+    cmp al, '9'
+    jbe .sel_ok
+    add al, 7
+.sel_ok:
+    push eax
+    mov dx, 0x3FD
+.wait_sel:
+    in al, dx
+    test al, 0x20
+    jz .wait_sel
+    pop eax
+    mov dx, 0x3F8
+    out dx, al
+    pop edx
+    pop eax
+    
+    add esp, 20                     ; Skip pm_cs, return_linear, runtime_base, heap_base, heap_size
+    push edx                        ; selector (32-bit push)
+    push ecx                        ; offset (32-bit push)
+    ; Now: [esp]=offset, [esp+4]=selector
+    
+    mov eax, ebx                    ; Restore return value
+    
+    ; Debug: print 'Y' right before retf
+    push eax
+    push edx
+    mov edx, 0x3FD
+.wait_y:
+    in al, dx
+    test al, 0x20
+    jz .wait_y
+    mov edx, 0x3F8
+    mov al, 'Y'
+    out dx, al
+    pop edx
+    pop eax
+    
+    o32 retf                        ; Far return to 16-bit code
+
+[BITS 16]
+; ============================================================================
 
 ; ============================================================================
 ; Internal: Call rt_load_library
@@ -1021,10 +1387,8 @@ call_rt_get_func:
     ret
 
 ; ============================================================================
-; 32-bit File I/O (using DPMI real-mode interrupt)
+; 16-bit PM File I/O (using DPMI 0x0300 real-mode interrupt simulation)
 ; ============================================================================
-
-[BITS 32]
 
 ; Open file for reading
 ; Open file (16-bit stack safe version)
@@ -1037,13 +1401,9 @@ open_file_16:
     push di
     push es
     
-    mov al, '['
-    call debug_char
+    DEBUG_PUTC '['
     
-    ; Zero the DPMI regs structure
-    push ds
-    push cs
-    pop ds
+    ; Zero the DPMI regs structure (DS already points to data segment)
     mov di, dpmi_regs
     mov cx, 26
     xor ax, ax
@@ -1051,51 +1411,96 @@ open_file_16:
     mov [di], ax
     add di, 2
     loop .zero_open
-    pop ds
     
-    mov al, '1'
-    call debug_char
+    DEBUG_PUTC '1'
     
     ; AH=3Dh AL=00h (open for reading)
-    mov word [cs:dpmi_regs+28], 0x3D00
+    mov word [dpmi_regs+28], 0x3D00
     
     ; DS:DX = xfer buffer (filename)
     mov ax, [cs:xfer_segment]
-    mov [cs:dpmi_regs+36], ax       ; DS = xfer segment
-    mov word [cs:dpmi_regs+20], 0   ; DX = 0
+    mov [dpmi_regs+36], ax       ; DS = xfer segment
+    mov word [dpmi_regs+20], 0   ; DX = 0
     
-    mov al, '2'
-    call debug_char
+    DEBUG_PUTC '2'
     
-    ; Call INT 21h via DPMI 0x0300
-    mov ax, 0x0300
-    mov bl, 0x21
-    xor bh, bh
-    xor cx, cx
-    push cs
+    ; Debug: print xfer segment
+    DEBUG_PUTS msg_dbg_xfer
+    DEBUG_HEX16 [cs:xfer_segment]
+    DEBUG_CRLF
+    
+    ; Debug: print ES:DI
+    push ds
     pop es
     mov di, dpmi_regs
-    int 0x31
-    jc .open_fail
+    DEBUG_PUTS msg_dbg_esdi
+    DEBUG_HEX16 es
+    DEBUG_PUTC ':'
+    DEBUG_HEX16 di
+    DEBUG_CRLF
     
-    mov al, '3'
-    call debug_char
+    ; Debug: print dpmi_regs contents (AX, DS, DX)
+    DEBUG_PUTS msg_dbg_regs
+    DEBUG_PUTS msg_dbg_ax
+    DEBUG_HEX16 [dpmi_regs+28]
+    DEBUG_PUTC ' '
+    DEBUG_PUTS msg_dbg_ds
+    DEBUG_HEX16 [dpmi_regs+36]
+    DEBUG_PUTC ' '
+    DEBUG_PUTS msg_dbg_dx
+    DEBUG_HEX16 [dpmi_regs+20]
+    DEBUG_CRLF
+    
+    ; Call INT 21h via DPMI 0x0300
+    ; Zero high bits of all registers to prevent GPF in CWSDPMI
+    xor eax, eax
+    xor ebx, ebx
+    xor ecx, ecx
+    xor edi, edi
+    
+    mov ax, 0x0300
+    mov bl, 0x21
+    push ds
+    pop es
+    mov di, dpmi_regs
+    
+    int 0x31
+    
+    ; Debug: DPMI returned
+    pushf
+    DEBUG_PUTS msg_dbg_dpmi_ret
+    popf
+    
+    jc .open_fail_carry
+    
+    DEBUG_PUTC '3'
     
     ; Check carry in returned flags
-    test word [cs:dpmi_regs+32], 1
-    jnz .open_fail
+    test word [dpmi_regs+32], 1
+    jnz .open_fail_flags
     
-    mov ax, [cs:dpmi_regs+28]       ; AX = file handle
+    mov ax, [dpmi_regs+28]       ; AX = file handle
     jmp .open_done
 
-.open_fail:
-    mov al, 'X'
-    call debug_char
+.open_fail_carry:
+    DEBUG_PUTS msg_dbg_fail_carry
+    DEBUG_PUTS msg_dbg_dos_err
+    DEBUG_HEX16 [dpmi_regs+28]
+    DEBUG_CRLF
+    DEBUG_PUTC 'C'
     mov ax, -1
+    jmp .open_exit
+
+.open_fail_flags:
+    DEBUG_PUTS msg_dbg_fail_flags
+    DEBUG_PUTC 'F'
+    mov ax, -1
+    jmp .open_exit
 
 .open_done:
-    mov al, ']'
-    call debug_char
+    DEBUG_PUTC ']'
+
+.open_exit:
     pop es
     pop di
     pop dx
@@ -1112,41 +1517,63 @@ get_file_size_16:
     push di
     push es
     
+    ; Debug: print handle
+    DEBUG_PUTS msg_dbg_size_entry
+    DEBUG_HEX16 bx
+    DEBUG_CRLF
+    
     mov [cs:temp_handle], bx
     
-    ; Zero regs
+    ; Zero regs (DS points to data segment where dpmi_regs is)
     mov di, dpmi_regs
     mov cx, 26
     xor ax, ax
 .zero_size:
-    mov [cs:di], ax
+    mov [di], ax                    ; Use DS:DI, not CS:DI!
     add di, 2
     loop .zero_size
     
     ; Seek to end: AH=42h AL=02h
-    mov word [cs:dpmi_regs+28], 0x4202
+    mov word [dpmi_regs+28], 0x4202
     mov ax, [cs:temp_handle]
-    mov [cs:dpmi_regs+16], ax       ; BX = handle
-    mov word [cs:dpmi_regs+20], 0   ; DX = 0
-    mov word [cs:dpmi_regs+24], 0   ; CX = 0
+    mov [dpmi_regs+16], ax          ; BX = handle
+    mov word [dpmi_regs+20], 0      ; DX = 0
+    mov word [dpmi_regs+24], 0      ; CX = 0
+    
+    ; Debug: print dpmi_regs setup
+    DEBUG_PUTS msg_dbg_size_regs
+    DEBUG_HEX16 [dpmi_regs+28]
+    DEBUG_PUTC ' '
+    DEBUG_HEX16 [dpmi_regs+16]
+    DEBUG_CRLF
+    
+    ; Zero high bits of all registers to prevent GPF in CWSDPMI
+    xor eax, eax
+    xor ebx, ebx
+    xor ecx, ecx
+    xor edi, edi
     
     mov ax, 0x0300
     mov bl, 0x21
-    xor bh, bh
-    xor cx, cx
-    push cs
+    push ds
     pop es
     mov di, dpmi_regs
     int 0x31
+    
+    ; Debug: DPMI returned
+    pushf
+    DEBUG_PUTS msg_dbg_size_dpmi
+    popf
+    
     jc .size_fail
     
-    test word [cs:dpmi_regs+32], 1
+    test word [dpmi_regs+32], 1
     jnz .size_fail
     
     ; Save size (DX:AX)
-    mov ax, [cs:dpmi_regs+28]       ; AX
+    mov ax, [dpmi_regs+28]          ; AX
     mov [cs:temp_size], ax
-    mov ax, [cs:dpmi_regs+20]       ; DX
+    mov ax, [dpmi_regs+20]          ; DX
     mov [cs:temp_size+2], ax
     
     ; Seek back to start: AH=42h AL=00h
@@ -1154,21 +1581,25 @@ get_file_size_16:
     mov cx, 26
     xor ax, ax
 .zero_size2:
-    mov [cs:di], ax
+    mov [di], ax                    ; Use DS:DI
     add di, 2
     loop .zero_size2
     
-    mov word [cs:dpmi_regs+28], 0x4200
+    mov word [dpmi_regs+28], 0x4200
     mov ax, [cs:temp_handle]
-    mov [cs:dpmi_regs+16], ax
-    mov word [cs:dpmi_regs+20], 0
-    mov word [cs:dpmi_regs+24], 0
+    mov [dpmi_regs+16], ax
+    mov word [dpmi_regs+20], 0
+    mov word [dpmi_regs+24], 0
+    
+    ; Zero high bits of all registers to prevent GPF in CWSDPMI
+    xor eax, eax
+    xor ebx, ebx
+    xor ecx, ecx
+    xor edi, edi
     
     mov ax, 0x0300
     mov bl, 0x21
-    xor bh, bh
-    xor cx, cx
-    push cs
+    push ds
     pop es
     mov di, dpmi_regs
     int 0x31
@@ -1179,6 +1610,13 @@ get_file_size_16:
     jmp .size_done
 
 .size_fail:
+    DEBUG_PUTS msg_dbg_size_fail
+    ; Print error info from dpmi_regs (AX=error, FLAGS)
+    DEBUG_PUTS msg_dbg_size_err
+    DEBUG_HEX16 [dpmi_regs+28]
+    DEBUG_PUTC ' '
+    DEBUG_HEX16 [dpmi_regs+32]
+    DEBUG_CRLF
     mov ax, -1
     mov dx, -1
 
@@ -1194,40 +1632,57 @@ temp_size:   dd 0
 
 ; Read file via transfer buffer (16-bit stack safe)
 ; Uses static variables for state
-; BX = handle, ES:DI = dest (flat), DX:CX = size
+; BX = handle, EDI = dest (flat 32-bit address), DX:CX = size
 ; xfer buffer used for transfer
 ; Returns: DX:AX = bytes read or AX=-1
+; Read file via DPMI 0x0300 into extended memory
+; BX = handle, CX:DX = size, EDI = 32-bit destination address
+; Returns: DX:AX = bytes read, or AX=-1 on error
 read_file_16:
     push bx
     push si
     push di
     push bp
+    push es
     
-    mov [cs:rf_handle], bx
-    mov [cs:rf_dest], di
-    mov [cs:rf_dest+2], es
-    mov [cs:rf_remaining], cx
-    mov [cs:rf_remaining+2], dx
-    mov word [cs:rf_total], 0
-    mov word [cs:rf_total+2], 0
+    mov [rf_handle], bx
+    mov [rf_dest], edi
+    mov [rf_remaining], cx
+    mov [rf_remaining+2], dx
+    mov word [rf_total], 0
+    mov word [rf_total+2], 0
+    
+    DEBUG_PUTS msg_dbg_read_seek_ok
+    DEBUG_CRLF
+    
+    ; Debug: print ext_mem_addr (destination base)
+    DEBUG_PUTC 'D'
+    DEBUG_PUTC '='
+    mov eax, [ext_mem_addr]
+    push eax
+    shr eax, 16
+    DEBUG_HEX16 ax
+    pop eax
+    DEBUG_HEX16 ax
+    DEBUG_CRLF
     
 .rf_loop:
     ; Check if done
-    mov ax, [cs:rf_remaining]
-    or ax, [cs:rf_remaining+2]
+    mov ax, [rf_remaining]
+    or ax, [rf_remaining+2]
     jz .rf_ok
     
-    ; Chunk size = min(remaining, 8192)
-    mov cx, [cs:rf_remaining]
-    mov dx, [cs:rf_remaining+2]
+    ; Chunk size = min(remaining, 4096)
+    mov cx, [rf_remaining]
+    mov dx, [rf_remaining+2]
     test dx, dx
     jnz .rf_big_chunk
-    cmp cx, 8192
+    cmp cx, 4096
     jbe .rf_chunk_ok
 .rf_big_chunk:
-    mov cx, 8192
+    mov cx, 4096
 .rf_chunk_ok:
-    mov [cs:rf_chunk], cx
+    mov [rf_chunk], cx
     
     ; Zero regs
     mov di, dpmi_regs
@@ -1235,73 +1690,123 @@ read_file_16:
     mov cx, 26
     xor ax, ax
 .rf_zero:
-    mov [cs:di], ax
+    mov [di], ax
     add di, 2
     loop .rf_zero
     pop cx
     
-    ; AH=3Fh (read)
-    mov word [cs:dpmi_regs+28], 0x3F00
-    mov ax, [cs:rf_handle]
-    mov [cs:dpmi_regs+16], ax       ; BX = handle
-    mov [cs:dpmi_regs+24], cx       ; CX = count
-    mov ax, [cs:xfer_segment]
-    mov [cs:dpmi_regs+36], ax       ; DS = xfer segment
-    mov word [cs:dpmi_regs+20], 0   ; DX = 0
+    ; AH=3Fh (read file)
+    mov word [dpmi_regs+28], 0x3F00
+    mov ax, [rf_handle]
+    mov [dpmi_regs+16], ax
+    mov ax, [rf_chunk]
+    mov [dpmi_regs+24], ax
+    mov ax, [xfer_segment]
+    mov [dpmi_regs+36], ax
+    mov [dpmi_regs+34], ax
+    mov word [dpmi_regs+20], 0
     
+    ; Zero high bits
+    xor eax, eax
+    xor ebx, ebx
+    xor ecx, ecx
+    xor edx, edx
+    xor esi, esi
+    xor edi, edi
+    xor ebp, ebp
+    movzx esp, sp
+    
+    ; DPMI call
     mov ax, 0x0300
     mov bl, 0x21
-    xor bh, bh
-    xor cx, cx
-    push cs
+    push ds
     pop es
     mov di, dpmi_regs
-    int 0x31
-    jc .rf_fail
     
-    test word [cs:dpmi_regs+32], 1
+    int 0x31
+    
+    jc .rf_fail
+    test word [dpmi_regs+32], 1
     jnz .rf_fail
     
-    ; AX = bytes read
-    mov cx, [cs:dpmi_regs+28]
+    mov cx, [dpmi_regs+28]
     test cx, cx
-    jz .rf_ok                       ; EOF
+    jz .rf_ok
     
-    ; Copy from xfer to dest using flat selectors
+    ; Print progress dot (serial only)
+    push ax
+    push dx
+    mov dx, 0x3FD
+.wait_dot:
+    in al, dx
+    test al, 0x20
+    jz .wait_dot
+    mov dx, 0x3F8
+    mov al, '.'
+    out dx, al
+    pop dx
+    pop ax
+    
+    ; Copy from xfer buffer to extended memory
     push cx
     push ds
     push es
     
-    mov ax, [cs:flat_ds]
+    ; Source: offset 0 in xfer_selector
+    xor si, si
+    
+    ; Destination: offset within ext_mem_sel
+    ; rf_dest is absolute, convert to offset
+    mov edi, [cs:rf_dest]
+    sub edi, [cs:ext_mem_addr]
+    mov di, di                      ; Use 16-bit DI (low word)
+    
+    ; DS = xfer_selector, ES = ext_mem_sel
+    mov ax, [cs:xfer_selector]
     mov ds, ax
+    mov ax, [cs:ext_mem_sel]
     mov es, ax
     
-    mov esi, [cs:xfer_linear]
-    mov eax, [cs:rf_dest+2]
-    shl eax, 16
-    mov ax, [cs:rf_dest]
-    mov edi, eax
-    
-    movzx ecx, word [esp+4]         ; chunk size
+    ; CX still has bytes to copy
     rep movsb
+    
+    ; Debug: print 'C' after copy
+    push ax
+    push dx
+    mov dx, 0x3FD
+.wait_c:
+    in al, dx
+    test al, 0x20
+    jz .wait_c
+    mov dx, 0x3F8
+    mov al, 'C'
+    out dx, al
+    pop dx
+    pop ax
     
     pop es
     pop ds
     pop cx
     
     ; Update counters
-    add [cs:rf_dest], cx
-    adc word [cs:rf_dest+2], 0
-    add [cs:rf_total], cx
-    adc word [cs:rf_total+2], 0
-    sub [cs:rf_remaining], cx
-    sbb word [cs:rf_remaining+2], 0
+    add [rf_dest], cx
+    adc word [rf_dest+2], 0
+    add [rf_total], cx
+    adc word [rf_total+2], 0
+    sub [rf_remaining], cx
+    sbb word [rf_remaining+2], 0
     
     ; If read less than requested, EOF
-    cmp cx, [cs:rf_chunk]
+    cmp cx, [rf_chunk]
     jb .rf_ok
     
     jmp .rf_loop
+
+.rf_seek_fail:
+    DEBUG_PUTS msg_dbg_read_seek_fail
+    mov ax, -1
+    mov dx, -1
+    jmp .rf_done
 
 .rf_fail:
     mov ax, -1
@@ -1309,10 +1814,15 @@ read_file_16:
     jmp .rf_done
 
 .rf_ok:
-    mov ax, [cs:rf_total]
-    mov dx, [cs:rf_total+2]
+    DEBUG_PUTS msg_dbg_read_ok
+    DEBUG_HEX16 [rf_total+2]
+    DEBUG_HEX16 [rf_total]
+    DEBUG_CRLF
+    mov ax, [rf_total]
+    mov dx, [rf_total+2]
 
 .rf_done:
+    pop es
     pop bp
     pop di
     pop si
@@ -1332,23 +1842,27 @@ close_file_16:
     push di
     push es
     
-    ; Zero regs
+    ; Zero regs (dpmi_regs is in data segment, use DS)
     mov di, dpmi_regs
     mov cx, 26
     xor ax, ax
 .zero_close:
-    mov [cs:di], ax
+    mov [di], ax                        ; Use DS:DI, not CS:DI
     add di, 2
     loop .zero_close
     
-    mov word [cs:dpmi_regs+28], 0x3E00   ; AH=3Eh
-    mov [cs:dpmi_regs+16], bx            ; BX = handle
+    mov word [dpmi_regs+28], 0x3E00     ; AH=3Eh
+    mov [dpmi_regs+16], bx              ; BX = handle
+    
+    ; Zero high bits of all registers to prevent GPF in CWSDPMI
+    xor eax, eax
+    xor ebx, ebx
+    xor ecx, ecx
+    xor edi, edi
     
     mov ax, 0x0300
     mov bl, 0x21
-    xor bh, bh
-    xor cx, cx
-    push cs
+    push ds
     pop es
     mov di, dpmi_regs
     int 0x31
@@ -1384,6 +1898,43 @@ msg_serial_getfunc:     db "[D32] d32_get_func() called", 13, 10, 0
 msg_serial_stub:        db "[D32] Returning stub function at ", 0
 msg_serial_err:         db "[D32] ERROR: ", 0
 
+; Runtime loading messages
+msg_serial_load_rt:     db "[D32] Loading RUNTIME.BIN...", 13, 10, 0
+msg_serial_opened:      db "[D32] File opened, handle=", 0
+msg_serial_size:        db "[D32] File size=", 0
+msg_serial_read:        db "[D32] Bytes read=", 0
+msg_serial_rt_ok:       db "[D32] Runtime loaded OK", 13, 10, 0
+msg_rt_skip:            db "[D32] Skipping runtime init (TODO)", 13, 10, 0
+msg_serial_fail_open:   db "[D32] FAIL: Cannot open RUNTIME.BIN", 13, 10, 0
+msg_serial_fail_size:   db "[D32] FAIL: Cannot get file size", 13, 10, 0
+msg_serial_fail_read:   db "[D32] FAIL: Cannot read file", 13, 10, 0
+msg_dbg_xfer:           db "[D32] xfer_segment=", 0
+msg_dbg_esdi:           db "[D32] ES:DI=", 0
+msg_dbg_dpmi_ret:       db "[D32] DPMI 0300 returned", 13, 10, 0
+msg_dbg_fail_carry:     db "[D32] FAIL: Carry set", 13, 10, 0
+msg_dbg_fail_flags:     db "[D32] FAIL: Flags carry", 13, 10, 0
+msg_dbg_fname:          db "[D32] Filename in xfer: ", 0
+msg_dbg_dos_err:        db "[D32] DOS error code: ", 0
+msg_dbg_regs:           db "[D32] dpmi_regs: ", 0
+msg_dbg_ax:             db "AX=", 0
+msg_dbg_ds:             db "DS=", 0
+msg_dbg_dx:             db "DX=", 0
+msg_dbg_size_entry:     db "[D32] get_file_size handle=", 0
+msg_dbg_size_regs:      db "[D32] seek AX:BX=", 0
+msg_dbg_size_dpmi:      db "[D32] seek DPMI returned", 13, 10, 0
+msg_dbg_size_fail:      db "[D32] seek DPMI FAIL", 13, 10, 0
+msg_dbg_size_err:       db "[D32] seek err AX:FLAGS=", 0
+msg_dbg_read_entry:     db "[D32] read_file handle=", 0
+msg_dbg_read_full:      db "[D32] regs EDI:ESI:EBP:res=", 0
+msg_dbg_read_regs:      db "[D32] regs BX:DX:CX:AX=", 0
+msg_dbg_read_segs:      db "[D32] segs FL:ES:DS:FS:GS=", 0
+msg_dbg_read_esdi:      db "[D32] read ES:DI=", 0
+msg_dbg_read_seek:      db "[D32] seek to start...", 0
+msg_dbg_read_seek_ok:   db "[D32] seek OK", 0
+msg_dbg_read_seek_fail: db "[D32] seek FAILED", 0
+msg_dbg_read_seek2:     db "[D32] seek ES:DI=", 0
+msg_dbg_read_ok:        db "[D32] Read complete, bytes=", 0
+
 ; Runtime filename
 runtime_filename: db "RUNTIME.BIN", 0
 
@@ -1402,6 +1953,11 @@ pm_ds:              dw 0
 pm_ss:              dw 0
 flat_cs:            dw 0
 flat_ds:            dw 0
+rt_call_addr:       dd 0            ; Far call address
+rt_call_seg:        dw 0            ; Far call segment
+trampoline_linear:  dd 0            ; Linear address of 32-bit trampoline
+return_linear:      dd 0            ; Linear address of return point
+cs_linear_base:     dd 0            ; Linear base of our CS
 
 ; Transfer buffer
 xfer_segment:       dw 0
@@ -1420,6 +1976,7 @@ file_size:          dd 0
 ; Extended memory
 ext_mem_addr:       dd 0
 ext_mem_handle:     dd 0
+ext_mem_sel:        dw 0            ; Selector for extended memory block
 heap_size_actual:   dd 0
 runtime_base:       dd 0            ; Where runtime is actually loaded
 mem_info:           times 12 dd 0   ; DPMI memory info buffer (48 bytes)

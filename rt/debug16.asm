@@ -28,7 +28,11 @@ COM1_STATUS equ 0x3FD
 
 ; -----------------------------------------------------------------------------
 ; Macros - C-style calling interface
+; All macros are conditional on D32_DEBUG being defined
+; Define D32_DEBUG before including this file to enable debug output
 ; -----------------------------------------------------------------------------
+
+%ifdef D32_DEBUG
 
 ; Print null-terminated string from CS segment
 ; Usage: DEBUG_PUTS label
@@ -126,16 +130,36 @@ COM1_STATUS equ 0x3FD
 %%done:
 %endmacro
 
-; Conditional debug - only if DEBUG is defined
-%ifdef DEBUG
-  %define DEBUG_ENABLED 1
-%else
-  %define DEBUG_ENABLED 0
-%endif
+%else ; D32_DEBUG not defined - empty macros
+
+%macro DEBUG_PUTS 1
+%endmacro
+
+%macro DEBUG_PUTC 1
+%endmacro
+
+%macro DEBUG_HEX16 1
+%endmacro
+
+%macro DEBUG_HEX8 1
+%endmacro
+
+%macro DEBUG_CRLF 0
+%endmacro
+
+%macro DEBUG_MARKER 2
+%endmacro
+
+%macro DEBUG_VAL 2
+%endmacro
+
+%endif ; D32_DEBUG
 
 ; -----------------------------------------------------------------------------
-; Implementation - Low-level functions
+; Implementation - Low-level functions (only included if D32_DEBUG)
 ; -----------------------------------------------------------------------------
+
+%ifdef D32_DEBUG
 
 ; Wait for transmitter ready, send character in AL
 ; Clobbers: nothing (preserves all registers)
@@ -237,6 +261,8 @@ _debug16_crlf:
     call _debug16_putc
     pop ax
     ret
+
+%endif ; D32_DEBUG
 
 %endif ; DEBUG16_ASM
 

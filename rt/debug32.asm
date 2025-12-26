@@ -40,7 +40,10 @@ COM1_STATUS_32 equ 0x3FD
 
 ; -----------------------------------------------------------------------------
 ; Macros - C-style calling interface for assembly
+; All macros are conditional on D32_DEBUG being defined
 ; -----------------------------------------------------------------------------
+
+%ifdef D32_DEBUG
 
 ; Print null-terminated string (flat address)
 ; Usage: DEBUG32_PUTS label  or  DEBUG32_PUTS esi
@@ -159,9 +162,42 @@ COM1_STATUS_32 equ 0x3FD
 %%done:
 %endmacro
 
+%else ; D32_DEBUG not defined - empty macros
+
+%macro DEBUG32_PUTS 1
+%endmacro
+
+%macro DEBUG32_PUTC 1
+%endmacro
+
+%macro DEBUG32_HEX32 1
+%endmacro
+
+%macro DEBUG32_HEX16 1
+%endmacro
+
+%macro DEBUG32_HEX8 1
+%endmacro
+
+%macro DEBUG32_CRLF 0
+%endmacro
+
+%macro DEBUG32_MARKER 2
+%endmacro
+
+%macro DEBUG32_PTR 1
+%endmacro
+
+%macro DEBUG32_VAL 2
+%endmacro
+
+%endif ; D32_DEBUG
+
 ; -----------------------------------------------------------------------------
-; Implementation - Low-level functions (32-bit)
+; Implementation - Low-level functions (32-bit, only if D32_DEBUG)
 ; -----------------------------------------------------------------------------
+
+%ifdef D32_DEBUG
 
 ; Wait for transmitter ready, send character in AL
 ; Clobbers: nothing (preserves all registers)
@@ -353,6 +389,8 @@ global _debug32_crlf_c
 _debug32_crlf_c:
     call _debug32_crlf
     ret
+
+%endif ; D32_DEBUG
 
 %endif ; DEBUG32_ASM
 
