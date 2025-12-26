@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
+import time
 from typing import TYPE_CHECKING
 from pathlib import Path
 from datetime import datetime
@@ -26,6 +28,155 @@ from dataclasses import dataclass
 
 if TYPE_CHECKING:
     pass
+
+
+# =============================================================================
+# Debugging: Screen Capture and Serial Logging
+# =============================================================================
+
+
+def capture_dosbox_window(output_dir: Path) -> Path | None:
+    """Capture DOSBox-X window screenshot using macOS screencapture.
+    
+    Returns path to screenshot if successful, None otherwise.
+    """
+    screenshot_path = output_dir / "crash_screenshot.png"
+    
+    try:
+        # Capture entire screen (simple, reliable)
+        # -x = no sound, -t png = PNG format
+        subprocess.run(
+            ["screencapture", "-x", "-t", "png", str(screenshot_path)],
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+        
+        if screenshot_path.exists() and screenshot_path.stat().st_size > 0:
+            return screenshot_path
+            
+    except Exception as e:
+        print(f"Screenshot capture failed: {e}")
+    
+    return None
+
+
+def run_dosbox_with_crash_capture(
+    dosbox_cmd: list[str],
+    output_dir: Path,
+    timeout: int,
+    env: dict,
+    cwd: str,
+) -> tuple[subprocess.CompletedProcess | None, Path | None]:
+    """Run DOSBox-X with crash/hang screenshot capture.
+    
+    If the process times out, captures a screenshot before killing it.
+    
+    Returns:
+        (CompletedProcess, None) on normal completion
+        (None, screenshot_path) on timeout (screenshot may be None if capture failed)
+    """
+    process = subprocess.Popen(
+        dosbox_cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        cwd=cwd,
+    )
+    
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+        return (
+            subprocess.CompletedProcess(
+                dosbox_cmd,
+                process.returncode,
+                stdout.decode("latin-1", errors="replace"),
+                stderr.decode("latin-1", errors="replace"),
+            ),
+            None,
+        )
+    except subprocess.TimeoutExpired:
+        print(f"DOSBox-X timed out after {timeout}s, capturing screenshot...")
+        
+        # Capture screenshot BEFORE killing
+        screenshot = capture_dosbox_window(output_dir)
+        
+        # Small delay to ensure capture completes
+        time.sleep(0.3)
+        
+        # Kill the process
+        process.kill()
+        try:
+            process.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            # Process is stuck in uninterruptible sleep - nothing we can do
+            pass
+        
+        return (None, screenshot)
+
+
+def is_dosbox_x(dosbox_exe: Path) -> bool:
+    """Check if the emulator is DOSBox-X."""
+    return "dosbox-x" in str(dosbox_exe).lower()
+
+
+def get_dosbox_config(dosbox_exe: Path) -> Path:
+    """Get appropriate config file based on emulator type."""
+    dosbox_dir = Path(__file__).parent
+    
+    if is_dosbox_x(dosbox_exe):
+        # DOSBox-X - use enhanced config with serial logging
+        dosbox_x_conf = dosbox_dir / "dosbox-x.conf"
+        if dosbox_x_conf.exists():
+            return dosbox_x_conf
+    
+    # Fall back to regular DOSBox config
+    return dosbox_dir / "dosbox.conf"
+
+
+def generate_dosbox_x_config(output_dir: Path, base_config: Path) -> Path:
+    """Generate DOSBox-X config with absolute path for serial log.
+    
+    DOSBox-X serial logging requires absolute paths for reliable file creation.
+    This function copies the base config and updates the serial1 line.
+    """
+    serial_log = output_dir / "serial.log"
+    config_out = output_dir / "dosbox.conf"
+    
+    # Read base config
+    content = base_config.read_text()
+    
+    # Replace serial1 line with absolute path
+    import re
+    content = re.sub(
+        r'^serial1=.*$',
+        f'serial1=file {serial_log}',
+        content,
+        flags=re.MULTILINE
+    )
+    
+    config_out.write_text(content)
+    return config_out
+
+
+def read_serial_log(output_dir: Path) -> str:
+    """Read serial debug log if it exists.
+    
+    The serial log contains debug output from both real mode and protected mode
+    code, written via COM1 port to a file.
+    """
+    # Check possible locations (DOSBox-X may create various names)
+    for log_name in ["serial.log", "serial", "serial_debug.log", "SERIAL.LOG"]:
+        log_path = output_dir / log_name
+        if log_path.exists():
+            try:
+                content = log_path.read_text(encoding="latin-1", errors="replace")
+                if content.strip():
+                    return f"\n=== SERIAL DEBUG LOG ({log_name}) ===\n{content}"
+            except Exception as e:
+                return f"\n=== SERIAL LOG ERROR: {e} ==="
+    
+    return ""
 
 
 def parse_video_buffer(raw_data: bytes) -> str:
@@ -730,6 +881,134 @@ EXIT
 """
 
 
+def run_serial_test(
+    timeout: int = 15,
+    output_dir: Path | None = None,
+    headless: bool = True,
+) -> TestResult:
+    """
+    Test serial port output with a simple real-mode program.
+    DOSBox-X only - uses COM1 file logging.
+
+    Returns:
+        TestResult with output and status
+    """
+    dosbox_exe = find_dosbox()
+    if not dosbox_exe:
+        return TestResult(
+            success=False,
+            output="DOSBox not found. Please install DOSBox-X.",
+            exit_code=None,
+            duration_ms=0,
+        )
+
+    if not is_dosbox_x(dosbox_exe):
+        return TestResult(
+            success=False,
+            output="Serial test requires DOSBox-X. Found: " + str(dosbox_exe),
+            exit_code=None,
+            duration_ms=0,
+        )
+
+    # Check for serial_test.com
+    serial_test = BUILD_DIR / "serial_test.com"
+    if not serial_test.exists():
+        return TestResult(
+            success=False,
+            output=f"serial_test.com not found at {serial_test}. Run: make build/serial_test.com",
+            exit_code=None,
+            duration_ms=0,
+        )
+
+    # Create output directory
+    if output_dir:
+        output_dir = Path(output_dir)
+    else:
+        output_dir = (
+            OUTPUTS_DIR
+            / f"serial_test_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        )
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    # Generate DOSBox-X config with absolute serial log path
+    base_config = get_dosbox_config(dosbox_exe)
+    config_file = generate_dosbox_x_config(output_dir, base_config)
+
+    # Copy test program
+    shutil.copy(serial_test, output_dir / "STEST.COM")
+
+    # Generate batch file
+    batch_content = f"""@ECHO OFF
+D:
+ECHO Serial port test starting...
+D:\\STEST.COM
+ECHO Test complete.
+EXIT
+"""
+    batch_file = output_dir / "RUN.BAT"
+    batch_file.write_text(batch_content, encoding="ascii")
+
+    # Build DOSBox command
+    work_abs = output_dir.resolve()
+    conf_abs = config_file.resolve()
+
+    dosbox_cmd = [str(dosbox_exe), "-conf", str(conf_abs)]
+    if headless:
+        dosbox_cmd.append("-exit")
+
+    dosbox_cmd.extend([
+        "-c", f"MOUNT D {work_abs}",
+        "-c", "D:",
+        "-c", "D:\\RUN.BAT",
+    ])
+
+    env = os.environ.copy()
+    if headless:
+        env["SDL_VIDEODRIVER"] = "dummy"
+    else:
+        env.pop("SDL_VIDEODRIVER", None)
+
+    effective_timeout = timeout if headless else 300
+    start_time = datetime.now()
+
+    try:
+        result = subprocess.run(
+            dosbox_cmd,
+            capture_output=True,
+            text=True,
+            timeout=effective_timeout,
+            cwd=str(output_dir),
+            env=env,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        duration = int((datetime.now() - start_time).total_seconds() * 1000)
+        return TestResult(
+            success=False,
+            output="DOSBox-X timed out",
+            exit_code=None,
+            duration_ms=duration,
+        )
+
+    duration = int((datetime.now() - start_time).total_seconds() * 1000)
+
+    # Read serial log
+    serial_content = read_serial_log(output_dir)
+
+    output_content = f"Output directory: {output_dir}\n"
+    output_content += serial_content if serial_content else "\n(No serial log found)"
+
+    # Check for expected output
+    success = "[SERIAL TEST]" in serial_content and "Test complete" in serial_content
+
+    return TestResult(
+        success=success,
+        output=output_content,
+        exit_code=0 if success else 1,
+        duration_ms=duration,
+    )
+
+
 def run_lib_test(
     timeout: int = 30,
     output_dir: Path | None = None,
@@ -796,10 +1075,15 @@ def run_lib_test(
         )
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    # Copy files
-    import shutil
+    # Select appropriate config file based on emulator
+    base_config = get_dosbox_config(dosbox_exe)
 
-    shutil.copy(DOSBOX_CONF, output_dir / "dosbox.conf")
+    # For DOSBox-X, generate config with absolute serial log path
+    if is_dosbox_x(dosbox_exe):
+        config_file = generate_dosbox_x_config(output_dir, base_config)
+    else:
+        shutil.copy(base_config, output_dir / "dosbox.conf")
+        config_file = output_dir / "dosbox.conf"
     shutil.copy(DOSBOX_DIR / "CWSDPMI.EXE", output_dir / "CWSDPMI.EXE")
     shutil.copy(caller, output_dir / "CALLER.COM")
     shutil.copy(runtime_bin, output_dir / "RUNTIME.BIN")
@@ -819,7 +1103,7 @@ def run_lib_test(
 
     # Build DOSBox command
     work_abs = output_dir.resolve()
-    conf_abs = DOSBOX_CONF.resolve()
+    conf_abs = (output_dir / "dosbox.conf").resolve()
 
     dosbox_cmd = [str(dosbox_exe), "-conf", str(conf_abs)]
     if headless:
@@ -839,26 +1123,31 @@ def run_lib_test(
 
     effective_timeout = timeout if headless else 300
     start_time = datetime.now()
-    try:
-        result = subprocess.run(
-            dosbox_cmd,
-            capture_output=True,
-            text=True,
-            timeout=effective_timeout,
-            cwd=str(DOSBOX_DIR),
-            env=env,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        duration = int((datetime.now() - start_time).total_seconds() * 1000)
+
+    # Use crash capture wrapper for better debugging
+    result, crash_screenshot = run_dosbox_with_crash_capture(
+        dosbox_cmd,
+        output_dir,
+        effective_timeout,
+        env,
+        str(output_dir),  # Run from output dir so serial log goes there
+    )
+
+    duration = int((datetime.now() - start_time).total_seconds() * 1000)
+
+    if result is None:
+        # Timed out - check for crash screenshot
+        timeout_msg = "DOSBox timed out"
+        if crash_screenshot:
+            timeout_msg += f"\nCrash screenshot saved: {crash_screenshot}"
+        # Still try to read any output that was written
+        serial_log = read_serial_log(output_dir)
         return TestResult(
             success=False,
-            output="DOSBox timed out",
+            output=timeout_msg + serial_log,
             exit_code=None,
             duration_ms=duration,
         )
-
-    duration = int((datetime.now() - start_time).total_seconds() * 1000)
 
     # Read output
     output_file = output_dir / "OUTPUT.TXT"
@@ -877,6 +1166,9 @@ def run_lib_test(
     # Include screen content in output
     if screen_content:
         output_content += "\n\n=== VIDEO BUFFER ===\n" + screen_content
+
+    # Include serial debug log
+    output_content += read_serial_log(output_dir)
 
     # Parse exit code
     exit_code = None
@@ -1267,6 +1559,11 @@ def main() -> int:
         action="store_true",
         help="Test library bridge (caller.com + RUNTIME.BIN + mathlib.d32)",
     )
+    parser.add_argument(
+        "--serial-test",
+        action="store_true",
+        help="Test serial port output (simple RM program, DOSBox-X only)",
+    )
 
     args = parser.parse_args()
 
@@ -1376,6 +1673,29 @@ def main() -> int:
             return 0
         else:
             print(f"✗ Library test failed ({result.duration_ms}ms)")
+            return 1
+
+    # Serial test mode (DOSBox-X only)
+    if args.serial_test:
+        print("Testing serial port output (DOSBox-X only)...")
+        if args.visible:
+            print("(Running with visible DOSBox window - close window when done)")
+        print("-" * 40)
+
+        result = run_serial_test(
+            timeout=args.timeout,
+            output_dir=args.output_dir,
+            headless=not args.visible,
+        )
+
+        print(result.output)
+        print("-" * 40)
+
+        if result.success:
+            print(f"✓ Serial test passed ({result.duration_ms}ms)")
+            return 0
+        else:
+            print(f"✗ Serial test failed ({result.duration_ms}ms)")
             return 1
 
     # Bridge test mode

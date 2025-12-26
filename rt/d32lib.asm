@@ -60,6 +60,10 @@ d32_init:
     push si
     push di
     
+    ; Serial: announce entry
+    mov si, msg_serial_init
+    call serial_puts
+    
     ; Check if already initialized
     cmp byte [cs:d32_initialized], 1
     je .success
@@ -73,6 +77,10 @@ d32_init:
     mov si, msg_init
     call print_string_bios
     
+    ; Serial: DPMI detected
+    mov si, msg_serial_dpmi_ok
+    call serial_puts
+    
     ; Allocate DPMI private data if needed
     mov si, msg_dbg_alloc
     call print_string_bios
@@ -83,6 +91,11 @@ d32_init:
     ; Enter protected mode
     mov si, msg_dbg_pm
     call print_string_bios
+    
+    ; Serial: entering PM
+    mov si, msg_serial_pm_enter
+    call serial_puts
+    
     call enter_pm
     test ax, ax
     jnz .error_pm
@@ -92,6 +105,29 @@ d32_init:
     mov [cs:pm_cs], cs
     mov [cs:pm_ds], ds
     mov [cs:pm_ss], ss
+    
+    ; Serial: PM entered, report selectors
+    mov si, msg_serial_pm_ok
+    call serial_puts
+    mov al, 'C'
+    call serial_putchar
+    mov al, 'S'
+    call serial_putchar
+    mov al, '='
+    call serial_putchar
+    mov ax, cs
+    call serial_hex_word
+    mov al, ' '
+    call serial_putchar
+    mov al, 'D'
+    call serial_putchar
+    mov al, 'S'
+    call serial_putchar
+    mov al, '='
+    call serial_putchar
+    mov ax, ds
+    call serial_hex_word
+    call serial_crlf
     
     mov al, '1'
     call debug_char
@@ -181,6 +217,10 @@ d32_load:
     push si
     push di
     
+    ; Serial debug
+    mov si, msg_serial_load
+    call serial_puts
+    
     mov al, '{'
     call debug_char
     
@@ -230,6 +270,10 @@ d32_get_func:
     push si
     push di
     
+    ; Serial debug
+    mov si, msg_serial_getfunc
+    call serial_puts
+    
     mov al, '<'
     call debug_char
     
@@ -245,6 +289,23 @@ d32_get_func:
     ; Return pm_cs:stub_func as far pointer (use saved PM code selector)
     mov ax, stub_func
     mov dx, [cs:pm_cs]
+    
+    ; Serial: report the returned address
+    push ax
+    push dx
+    mov si, msg_serial_stub
+    call serial_puts
+    mov ax, dx                  ; Segment
+    call serial_hex_word
+    mov al, ':'
+    call serial_putchar
+    pop dx
+    pop ax
+    push ax
+    call serial_hex_word        ; Offset
+    call serial_crlf
+    pop ax
+    
     jmp .done
 
 .not_init:
@@ -350,15 +411,46 @@ print_string_bios:
     ret
 
 ; ============================================================================
-; Debug helper
+; Debug helpers - Screen Output
 ; ============================================================================
 
+; Print single character to screen via BIOS
+; AL = character to print
 debug_char:
     push bx
     mov ah, 0x0E
     mov bx, 0x0007
     int 0x10
     pop bx
+    ret
+
+; ============================================================================
+; Serial Port Debug Output (from debug16.asm)
+; ============================================================================
+%include "debug16.asm"
+
+; Aliases for backward compatibility with existing code
+serial_putchar  equ _debug16_putc
+serial_puts     equ _debug16_puts
+serial_hex_byte equ _debug16_hex8
+serial_hex_word equ _debug16_hex16
+serial_crlf     equ _debug16_crlf
+
+; ============================================================================
+; Combined debug output (both screen and serial)
+; ============================================================================
+
+; Print character to both screen and serial
+debug_char_both:
+    call debug_char             ; Screen via INT 10h
+    call _debug16_putc          ; Serial via COM1
+    ret
+
+; Print string to both screen and serial
+; CS:SI = pointer to string
+debug_string_both:
+    call print_string_bios      ; Screen
+    call _debug16_puts          ; Serial
     ret
 
 ; ============================================================================
@@ -1281,6 +1373,16 @@ msg_dbg_alloc:  db "  Alloc priv...", 0
 msg_dbg_pm:     db "OK", 13, 10, "  Enter PM...", 0
 msg_dbg_pm_ok:  db "OK", 13, 10, 0
 msg_dbg_sel:    db "  Setup sel...", 0
+
+; Serial debug messages
+msg_serial_init:        db "[D32] d32_init() called", 13, 10, 0
+msg_serial_dpmi_ok:     db "[D32] DPMI host detected", 13, 10, 0
+msg_serial_pm_enter:    db "[D32] Entering protected mode...", 13, 10, 0
+msg_serial_pm_ok:       db "[D32] Now in PM - ", 0
+msg_serial_load:        db "[D32] d32_load() called", 13, 10, 0
+msg_serial_getfunc:     db "[D32] d32_get_func() called", 13, 10, 0
+msg_serial_stub:        db "[D32] Returning stub function at ", 0
+msg_serial_err:         db "[D32] ERROR: ", 0
 
 ; Runtime filename
 runtime_filename: db "RUNTIME.BIN", 0

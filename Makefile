@@ -99,6 +99,9 @@ $(BUILD_DIR)/dossys_asm.o: $(RT_DIR)/dossys_asm.asm | $(BUILD_DIR)
 $(BUILD_DIR)/thunk.o: $(RT_DIR)/thunk.asm | $(BUILD_DIR)
 	$(NASM) $(NASMFLAGS_ELF) -o $@ $<
 
+$(BUILD_DIR)/debug32.o: $(RT_DIR)/debug32.asm | $(BUILD_DIR)
+	$(NASM) $(NASMFLAGS_ELF) -o $@ $<
+
 # Libc components
 $(BUILD_DIR)/string.o: $(LIBC_DIR)/string.c | $(BUILD_DIR)
 	$(CROSS_CC) $(CROSS_CFLAGS) -c -o $@ $<
@@ -114,6 +117,7 @@ RUNTIME_OBJS = $(BUILD_DIR)/runtime_main.o \
                $(BUILD_DIR)/dossys.o \
                $(BUILD_DIR)/dossys_asm.o \
                $(BUILD_DIR)/thunk.o \
+               $(BUILD_DIR)/debug32.o \
                $(BUILD_DIR)/string.o \
                $(BUILD_DIR)/stdio.o \
                $(BUILD_DIR)/malloc.o
@@ -165,8 +169,8 @@ $(BUILD_DIR)/hello.d32: $(BUILD_DIR)/hello.o $(BUILD_DIR)/d32pack
 # D32 Library (linkable 16-bit library for RM programs)
 # ============================================================================
 
-$(BUILD_DIR)/d32lib.obj: $(RT_DIR)/d32lib.asm $(INCLUDE_DIR)/d32lib.inc | $(BUILD_DIR)
-	$(NASM) -f obj -I$(INCLUDE_DIR)/ -o $@ $<
+$(BUILD_DIR)/d32lib.obj: $(RT_DIR)/d32lib.asm $(RT_DIR)/debug16.asm $(INCLUDE_DIR)/d32lib.inc | $(BUILD_DIR)
+	$(NASM) -f obj -I$(RT_DIR)/ -I$(INCLUDE_DIR)/ -o $@ $<
 
 # ============================================================================
 # Bridge Examples (library mode demonstration)
@@ -195,6 +199,10 @@ $(BUILD_DIR)/loadtest.com: $(EXAMPLES_DIR)/loadtest.asm | $(BUILD_DIR)
 
 # D32 library initialization test
 $(BUILD_DIR)/test_init.com: $(EXAMPLES_DIR)/test_init.asm | $(BUILD_DIR)
+	$(NASM) -f bin -o $@ $<
+
+# Serial port test (simple RM program)
+$(BUILD_DIR)/serial_test.com: $(EXAMPLES_DIR)/serial_test.asm | $(BUILD_DIR)
 	$(NASM) -f bin -o $@ $<
 
 # ============================================================================
