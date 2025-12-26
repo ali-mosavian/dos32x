@@ -1,71 +1,62 @@
-; D32 Example Caller - Real Mode Application
+; D32 Example Caller - Real Mode Application (New API)
 ;
 ; This is an example real mode application that demonstrates how to use
-; the D32 bridge to load and call 32-bit library functions.
+; the D32 library to load and call 32-bit library functions.
 ;
 ; Build:
 ;   nasm -f bin caller.asm -o caller.com
 ;
 ; Usage:
-;   First run d32load.com to install the TSR
-;   Then run caller.com
+;   Requires CWSDPMI or other DPMI host
+;   Just run caller.com (it initializes D32 internally)
 
 [BITS 16]
 [ORG 0x100]
 
-; D32 API interrupt
-D32_INT     equ 0xD3
-
-; D32 API functions (AH values)
-D32_LOAD    equ 0x00
-D32_UNLOAD  equ 0x01
-D32_GETPROC equ 0x02
-D32_CALL    equ 0x03
-
 start:
     ; Print banner
-    mov si, msg_banner
-    call print_string
+    mov dx, msg_banner
+    mov ah, 9
+    int 0x21
     
-    ; Check if D32 is installed
-    call check_d32
-    jc .not_installed
+    ; Initialize D32 (enters PM, loads runtime)
+    mov dx, msg_init
+    mov ah, 9
+    int 0x21
     
-    mov si, msg_d32_found
-    call print_string
+    call d32_init
+    test ax, ax
+    jnz .init_failed
+    
+    mov dx, msg_init_ok
+    mov ah, 9
+    int 0x21
     
     ; Load the math library
-    mov si, msg_loading
-    call print_string
-    mov si, mathlib_name
-    call print_string
-    mov si, msg_crlf
-    call print_string
+    mov dx, msg_loading
+    mov ah, 9
+    int 0x21
     
-    mov ah, D32_LOAD
     mov dx, mathlib_name
-    int D32_INT
+    call d32_load
     
     test ax, ax
     jz .load_failed
     
     mov [lib_handle], ax
     
-    mov si, msg_loaded
-    call print_string
+    mov dx, msg_loaded
+    mov ah, 9
+    int 0x21
     
     ; Get pointer to 'add' function
-    mov si, msg_getproc
-    call print_string
-    mov si, add_name
-    call print_string
-    mov si, msg_crlf
-    call print_string
+    mov dx, msg_getproc
+    mov ah, 9
+    int 0x21
     
-    mov ah, D32_GETPROC
     mov bx, [lib_handle]
     mov dx, add_name
-    int D32_INT
+    call d32_get_func
     
     ; DX:AX = callback address
     mov [add_func], ax
@@ -76,19 +67,23 @@ start:
     test dx, dx
     jnz .have_add
     
-    mov si, msg_getproc_fail
-    call print_string
+    mov dx, msg_getproc_fail
+    mov ah, 9
+    int 0x21
     jmp .cleanup
 
 .have_add:
-    mov si, msg_got_func
-    call print_string
+    mov dx, msg_got_func
+    mov ah, 9
+    int 0x21
     
     ; Test: call add(10, 25) - should return 35
-    mov si, msg_calling
-    call print_string
+    mov dx, msg_calling_add
+    mov ah, 9
+    int 0x21
     
     ; Push arguments (right to left for cdecl)
+    ; Note: 16-bit args are sign-extended to 32-bit by callback handler
     push word 25                ; arg2
     push word 10                ; arg1
     
@@ -96,42 +91,40 @@ start:
     call far [add_func]
     add sp, 4                   ; Clean up arguments
     
-    ; Result is in AX
+    ; Result is in AX (low 16 bits of EAX)
     mov [result], ax
     
     ; Print result
-    mov si, msg_result
-    call print_string
+    mov dx, msg_result
+    mov ah, 9
+    int 0x21
     mov ax, [result]
     call print_number
-    mov si, msg_crlf
-    call print_string
+    call print_crlf
     
     ; Expected: 35
     cmp word [result], 35
     jne .wrong_result
     
-    mov si, msg_correct
-    call print_string
+    mov dx, msg_correct
+    mov ah, 9
+    int 0x21
     jmp .test_multiply
 
 .wrong_result:
-    mov si, msg_wrong
-    call print_string
+    mov dx, msg_wrong
+    mov ah, 9
+    int 0x21
 
 .test_multiply:
     ; Get pointer to 'multiply' function
-    mov si, msg_getproc
-    call print_string
-    mov si, multiply_name
-    call print_string
-    mov si, msg_crlf
-    call print_string
+    mov dx, msg_getproc_mul
+    mov ah, 9
+    int 0x21
     
-    mov ah, D32_GETPROC
     mov bx, [lib_handle]
     mov dx, multiply_name
-    int D32_INT
+    call d32_get_func
     
     mov [mul_func], ax
     mov [mul_func+2], dx
@@ -141,17 +134,20 @@ start:
     test dx, dx
     jnz .have_mul
     
-    mov si, msg_getproc_fail
-    call print_string
+    mov dx, msg_getproc_fail
+    mov ah, 9
+    int 0x21
     jmp .cleanup
 
 .have_mul:
-    mov si, msg_got_func
-    call print_string
+    mov dx, msg_got_func
+    mov ah, 9
+    int 0x21
     
     ; Test: call multiply(7, 8) - should return 56
-    mov si, msg_calling_mul
-    call print_string
+    mov dx, msg_calling_mul
+    mov ah, 9
+    int 0x21
     
     push word 8                 ; arg2
     push word 7                 ; arg1
@@ -160,111 +156,81 @@ start:
     
     mov [result], ax
     
-    mov si, msg_result
-    call print_string
+    mov dx, msg_result
+    mov ah, 9
+    int 0x21
     mov ax, [result]
     call print_number
-    mov si, msg_crlf
-    call print_string
+    call print_crlf
     
     cmp word [result], 56
     jne .wrong_result2
     
-    mov si, msg_correct
-    call print_string
+    mov dx, msg_correct
+    mov ah, 9
+    int 0x21
     jmp .cleanup
 
 .wrong_result2:
-    mov si, msg_wrong
-    call print_string
+    mov dx, msg_wrong
+    mov ah, 9
+    int 0x21
 
 .cleanup:
     ; Unload the library
-    mov si, msg_unloading
-    call print_string
+    mov dx, msg_unloading
+    mov ah, 9
+    int 0x21
     
-    mov ah, D32_UNLOAD
     mov bx, [lib_handle]
-    int D32_INT
+    call d32_unload
     
-    mov si, msg_done
-    call print_string
+    ; Clean up D32
+    call d32_exit
+    
+    mov dx, msg_done
+    mov ah, 9
+    int 0x21
     
     ; Exit
     mov ax, 0x4C00
     int 0x21
 
-.not_installed:
-    mov si, msg_not_installed
-    call print_string
+.init_failed:
+    mov dx, msg_init_fail
+    mov ah, 9
+    int 0x21
+    
+    ; Print error code
+    call print_number
+    call print_crlf
+    
     mov ax, 0x4C01
     int 0x21
 
 .load_failed:
-    mov si, msg_load_fail
-    call print_string
+    mov dx, msg_load_fail
+    mov ah, 9
+    int 0x21
+    call d32_exit
     mov ax, 0x4C01
     int 0x21
 
 ; ============================================================================
-; Check if D32 is installed
-; Returns: CF=0 if installed, CF=1 if not
+; Print helpers (using DOS INT 21h)
 ; ============================================================================
 
-check_d32:
-    push es
-    push bx
-    
-    ; Get INT D3h vector
-    mov ax, 0x35D3
-    int 0x21
-    ; ES:BX = handler
-    
-    ; Signature is 4 bytes BEFORE the handler (at tsr_signature label)
-    ; Check for "D32!" signature
-    sub bx, 4
-    cmp word [es:bx], 'D3'      ; "D3" = 0x3344
-    jne .not_found
-    cmp word [es:bx+2], '2!'    ; "2!" = 0x2132
-    jne .not_found
-    
-    clc
-    jmp .done
-    
-.not_found:
-    stc
-    
-.done:
-    pop bx
-    pop es
-    ret
-
-; ============================================================================
-; Print null-terminated string
-; SI = pointer to string
-; ============================================================================
-
-print_string:
+print_crlf:
     push ax
-    push bx
-.loop:
-    lodsb
-    test al, al
-    jz .done
-    mov ah, 0x0E
-    mov bx, 0x0007
-    int 0x10
-    jmp .loop
-.done:
-    pop bx
+    push dx
+    mov dx, msg_crlf
+    mov ah, 9
+    int 0x21
+    pop dx
     pop ax
     ret
 
-; ============================================================================
-; Print 16-bit number in decimal
-; AX = number
-; ============================================================================
-
+; Print 16-bit number in decimal (AX = number)
 print_number:
     push ax
     push bx
@@ -278,12 +244,9 @@ print_number:
     jnz .push_digits
     
     ; Handle zero
-    mov al, '0'
-    mov ah, 0x0E
-    push bx
-    mov bx, 0x0007
-    int 0x10
-    pop bx
+    mov dl, '0'
+    mov ah, 2
+    int 0x21
     jmp .done
     
 .push_digits:
@@ -298,13 +261,10 @@ print_number:
 .pop_digits:
     test cx, cx
     jz .done
-    pop ax
-    add al, '0'
-    mov ah, 0x0E
-    push bx
-    mov bx, 0x0007
-    int 0x10
-    pop bx
+    pop dx
+    add dl, '0'
+    mov ah, 2
+    int 0x21
     dec cx
     jmp .pop_digits
     
@@ -316,72 +276,104 @@ print_number:
     ret
 
 ; ============================================================================
+; D32 API Stubs (These would be linked from d32lib.obj in a real build)
+; For standalone COM file, we include inline implementations
+; ============================================================================
+
+; For a standalone COM file, these are stub implementations that use INT D3h
+; if the TSR is installed. For proper operation, link with d32lib.obj instead.
+
+d32_init:
+    ; Check if D32 TSR is installed (via INT D3h signature check)
+    push es
+    push bx
+    
+    mov ax, 0x35D3          ; Get INT D3h vector
+    int 0x21
+    
+    ; Check for "D32!" signature at ES:BX-4
+    sub bx, 4
+    cmp word [es:bx], 'D3'  ; 0x3344
+    jne .no_tsr
+    cmp word [es:bx+2], '2!' ; 0x2132
+    jne .no_tsr
+    
+    pop bx
+    pop es
+    xor ax, ax              ; Success (TSR provides services)
+    ret
+
+.no_tsr:
+    pop bx
+    pop es
+    mov ax, 1               ; Error: No DPMI/TSR
+    ret
+
+d32_load:
+    ; DX = filename
+    ; For TSR mode: AH=00h, DX=filename, INT D3h
+    push dx
+    mov ah, 0x00
+    int 0xD3
+    pop dx
+    ret
+
+d32_get_func:
+    ; BX = handle, DX = name
+    ; For TSR mode: AH=02h, BX=handle, DX=name, INT D3h -> DX:AX
+    mov ah, 0x02
+    int 0xD3
+    ret
+
+d32_unload:
+    ; BX = handle
+    ; For TSR mode: AH=01h, BX=handle, INT D3h
+    mov ah, 0x01
+    int 0xD3
+    ret
+
+d32_exit:
+    ; No-op for TSR mode
+    xor ax, ax
+    ret
+
+; ============================================================================
 ; Data
 ; ============================================================================
 
 section .data
 
-msg_banner:
-    db "D32 Caller Demo", 13, 10
-    db "===============", 13, 10, 0
+msg_banner:     db "D32 Caller Demo (Library API)", 13, 10
+                db "=============================", 13, 10, '$'
 
-msg_d32_found:
-    db "D32 bridge detected.", 13, 10, 0
+msg_init:       db "Initializing D32...", 13, 10, '$'
+msg_init_ok:    db "D32 initialized.", 13, 10, '$'
+msg_init_fail:  db "D32 init failed. Error: ", '$'
 
-msg_not_installed:
-    db "Error: D32 not installed. Run D32LOAD.COM first.", 13, 10, 0
+msg_loading:    db "Loading MATHLIB.D32...", 13, 10, '$'
+msg_loaded:     db "Library loaded.", 13, 10, '$'
+msg_load_fail:  db "Failed to load library.", 13, 10, '$'
 
-msg_loading:
-    db "Loading library: ", 0
+msg_getproc:    db "Getting 'add' function...", 13, 10, '$'
+msg_getproc_mul: db "Getting 'multiply' function...", 13, 10, '$'
+msg_getproc_fail: db "Function not found.", 13, 10, '$'
+msg_got_func:   db "Function found.", 13, 10, '$'
 
-msg_loaded:
-    db "Library loaded successfully.", 13, 10, 0
+msg_calling_add: db "Calling add(10, 25)...", 13, 10, '$'
+msg_calling_mul: db "Calling multiply(7, 8)...", 13, 10, '$'
+msg_result:     db "Result: ", '$'
+msg_correct:    db "Correct!", 13, 10, '$'
+msg_wrong:      db "Wrong!", 13, 10, '$'
 
-msg_load_fail:
-    db "Error: Failed to load library.", 13, 10, 0
+msg_unloading:  db "Unloading library...", 13, 10, '$'
+msg_done:       db "Done.", 13, 10, '$'
 
-msg_getproc:
-    db "Getting function: ", 0
-
-msg_getproc_fail:
-    db "Error: Function not found.", 13, 10, 0
-
-msg_got_func:
-    db "Function found.", 13, 10, 0
-
-msg_calling:
-    db "Calling add(10, 25)...", 13, 10, 0
-
-msg_calling_mul:
-    db "Calling multiply(7, 8)...", 13, 10, 0
-
-msg_result:
-    db "Result: ", 0
-
-msg_correct:
-    db "Correct!", 13, 10, 0
-
-msg_wrong:
-    db "Wrong result!", 13, 10, 0
-
-msg_unloading:
-    db "Unloading library...", 13, 10, 0
-
-msg_done:
-    db "Done.", 13, 10, 0
-
-msg_crlf:
-    db 13, 10, 0
+msg_crlf:       db 13, 10, '$'
 
 ; Library and function names
-mathlib_name:
-    db "MATHLIB.D32", 0
-
-add_name:
-    db "add", 0
-
-multiply_name:
-    db "multiply", 0
+mathlib_name:   db "MATHLIB.D32", 0
+add_name:       db "add", 0
+multiply_name:  db "multiply", 0
 
 section .bss
 
@@ -390,4 +382,3 @@ lib_handle:     resw 1
 add_func:       resd 1          ; Far pointer (seg:off)
 mul_func:       resd 1          ; Far pointer (seg:off)
 result:         resw 1
-
