@@ -1226,7 +1226,172 @@ trampoline_32:
 ; ============================================================================
 
 ; ============================================================================
-; Internal: Call rt_load_library
+; Generic Runtime Function Call
+; ============================================================================
+;
+; call_runtime_func - Call a 32-bit runtime function
+;
+; Before calling, set up call_desc:
+;   call_desc.func_offset = offset from runtime_base
+;   call_desc.arg_count = number of arguments (0-4)
+;   call_desc.args[0..3] = arguments (32-bit each)
+;
+; Returns:
+;   call_desc.result = return value from function
+;   AX = 0 on success, -1 on error
+;
+; ============================================================================
+
+call_runtime_func:
+    push bx
+    push cx
+    push dx
+    push si
+    push di
+    
+    ; Save 16-bit state
+    mov [cs:saved_sp], sp
+    mov [cs:saved_ss], ss
+    
+    ; Calculate linear address of generic trampoline
+    ; Use previously calculated CS base
+    mov eax, [cs:cs_linear_base]
+    add eax, trampoline_32_generic
+    mov [cs:trampoline_linear], eax
+    
+    ; Return offset (within pm_cs)
+    mov eax, .return_from_32
+    mov [cs:return_linear], eax
+    
+    ; Switch to flat data segments
+    mov ax, [cs:flat_ds]
+    mov ds, ax
+    mov es, ax
+    mov ss, ax
+    
+    ; Set up 32-bit stack at top of allocated memory
+    mov eax, [cs:ext_mem_addr]
+    add eax, [cs:heap_size_actual]
+    sub eax, 0x200                      ; Leave space (different from init_runtime)
+    mov esp, eax
+    
+    ; Push arguments from call_desc (right to left for cdecl)
+    ; First check arg count
+    mov ecx, [cs:call_desc.arg_count]
+    cmp ecx, 4
+    ja .bad_args
+    test ecx, ecx
+    jz .args_done
+    
+    ; Push args in reverse order
+    cmp ecx, 4
+    jb .skip_arg3
+    push dword [cs:call_desc.args + 12]
+.skip_arg3:
+    cmp ecx, 3
+    jb .skip_arg2
+    push dword [cs:call_desc.args + 8]
+.skip_arg2:
+    cmp ecx, 2
+    jb .skip_arg1
+    push dword [cs:call_desc.args + 4]
+.skip_arg1:
+    push dword [cs:call_desc.args + 0]
+    
+.args_done:
+    ; Push return info
+    push dword [cs:return_linear]
+    movzx eax, word [cs:pm_cs]
+    push eax
+    
+    ; Push target info
+    push dword [cs:trampoline_linear]
+    movzx eax, word [cs:flat_cs]
+    push eax
+    
+    ; Swap for retf (needs offset then selector)
+    pop eax                             ; flat_cs
+    pop ebx                             ; trampoline_linear
+    push eax                            ; selector
+    push ebx                            ; offset
+    
+    o32 retf
+    
+.return_from_32:
+    ; Return from 32-bit code
+    ; EAX contains return value
+    
+    ; Restore 16-bit segments and stack
+    mov bx, [cs:pm_ds]
+    mov ds, bx
+    mov es, bx
+    movzx esp, word [cs:saved_sp]
+    mov ss, bx
+    
+    ; Store result
+    mov [cs:call_desc.result], eax
+    
+    xor ax, ax                          ; Success
+    jmp .done
+
+.bad_args:
+    ; Restore segments first
+    mov ax, [cs:pm_ds]
+    mov ds, ax
+    mov es, ax
+    movzx esp, word [cs:saved_sp]
+    mov ss, ax
+    mov ax, -1
+
+.done:
+    pop di
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    ret
+
+; ============================================================================
+; Generic 32-bit Trampoline
+; ============================================================================
+; Stack on entry:
+;   [esp+0] = pm_cs (return selector)
+;   [esp+4] = return_linear (return offset)
+;   [esp+8...] = function arguments (if any)
+;
+[BITS 32]
+trampoline_32_generic:
+    ; Calculate target address: runtime_base + func_offset
+    mov eax, [cs:runtime_base]
+    add eax, [cs:call_desc.func_offset]
+    
+    ; Call the function
+    ; Arguments are already on stack above our return address
+    call eax
+    
+    ; Clean up arguments
+    mov ecx, [cs:call_desc.arg_count]
+    shl ecx, 2                          ; *4 for 32-bit args
+    add esp, ecx
+    
+    ; Save return value
+    mov ebx, eax
+    
+    ; Set up far return
+    ; Stack: [esp+0]=pm_cs, [esp+4]=return_linear
+    mov ecx, [esp+4]                    ; return offset
+    mov edx, [esp+0]                    ; return selector
+    add esp, 8                          ; Remove them
+    push edx                            ; selector
+    push ecx                            ; offset
+    
+    mov eax, ebx                        ; Restore return value
+    o32 retf
+
+[BITS 16]
+
+; ============================================================================
+; Internal: Call rt_load_library (LEGACY - to be removed)
 ; ============================================================================
 
 call_rt_load_library:
@@ -1992,5 +2157,12 @@ temp_funcname:      dw 0
 init_result:        dd 0
 load_result:        dd 0
 callback_result:    dd 0
+
+; Call descriptor for call_runtime_func
+call_desc:
+.func_offset:       dd 0                ; Offset from runtime_base
+.arg_count:         dd 0                ; Number of 32-bit arguments (0-4)
+.args:              dd 0, 0, 0, 0       ; Up to 4 arguments
+.result:            dd 0                ; Return value
 
 section .bss
