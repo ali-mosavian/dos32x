@@ -217,9 +217,9 @@ d32_load:
     
     ; Copy filename to transfer buffer
     ; Source: DS:DX (caller's data segment)
-    ; Dest: xfer_segment:0
+    ; Dest: xfer_selector:0 (use selector, not segment in PM!)
     mov si, dx                          ; SI = filename offset
-    mov ax, [cs:xfer_segment]
+    mov ax, [cs:xfer_selector]
     mov es, ax
     xor di, di                          ; DI = 0 (dest offset in xfer)
     mov cx, 127                         ; Max filename length
@@ -304,9 +304,9 @@ d32_get_func:
     
     ; Copy function name to transfer buffer
     ; Source: DS:DX (caller's data segment)
-    ; Dest: xfer_segment:0
+    ; Dest: xfer_selector:0 (use selector, not segment in PM!)
     mov si, dx                          ; SI = funcname offset
-    mov ax, [cs:xfer_segment]
+    mov ax, [cs:xfer_selector]
     mov es, ax
     xor di, di                          ; DI = 0 (dest offset)
     mov cx, 127                         ; Max name length
@@ -346,28 +346,15 @@ d32_get_func:
     DEBUG_HEX16 [cs:temp_func_addr]
     DEBUG_CRLF
     
-    ; Call rt_alloc_callback(func_addr, arg_count)
-    ; Assume 2 args for now (most common for simple functions)
-    mov dword [cs:call_desc.func_offset], RT_ALLOC_CB
-    mov dword [cs:call_desc.arg_count], 2
+    ; For now, return a PM thunk instead of DPMI callback
+    ; Store the function address for the stub to use
     mov eax, [cs:temp_func_addr]
-    mov [cs:call_desc.args], eax        ; arg0 = func_addr
-    mov dword [cs:call_desc.args + 4], 2 ; arg1 = 2 arguments
+    mov [cs:stub_target], eax
     
-    call call_runtime_func
-    test ax, ax
-    jnz .cb_alloc_failed
-    
-    ; Get callback address
-    ; rt_alloc_callback returns packed SEG:OFF (seg in high 16, off in low 16)
-    mov eax, [cs:call_desc.result]
-    test eax, eax
-    jz .cb_alloc_failed
-    
-    ; Unpack: DX = segment (high 16), AX = offset (low 16)
-    mov edx, eax
-    shr edx, 16                         ; DX = segment
-    and eax, 0xFFFF                     ; AX = offset
+    ; Return pm_cs:stub_func as the callable address
+    ; This is a PM far pointer that the caller can call directly
+    mov ax, stub_func
+    mov dx, [cs:pm_cs]
     
     DEBUG_PUTS msg_serial_func_result
     DEBUG_HEX16 dx
@@ -412,18 +399,41 @@ d32_get_func:
     pop bp
     ret
 
-; Stub function that returns a fixed value (for testing)
+; Stub function - PM thunk that calls the 32-bit target function
 ; Called via FAR call with 2 word arguments on stack
 ; Stack: [bp][ret_off][ret_seg][arg1][arg2]
 ;        bp+0 bp+2    bp+4    bp+6   bp+8
 stub_func:
     push bp
     mov bp, sp
+    push bx
+    push cx
+    push si
+    push di
     
-    ; Return arg1 + arg2 (simple test)
-    mov ax, [bp+6]              ; arg1
-    add ax, [bp+8]              ; arg2
+    ; Get arguments from stack (16-bit values, zero-extend to 32-bit)
+    movzx eax, word [bp+6]              ; arg1
+    mov [cs:call_desc.args], eax
+    movzx eax, word [bp+8]              ; arg2
+    mov [cs:call_desc.args + 4], eax
     
+    ; Set up call descriptor
+    ; We have the absolute address in stub_target, need to calculate offset from runtime_base
+    mov eax, [cs:stub_target]
+    sub eax, [cs:runtime_base]          ; Convert to offset
+    mov [cs:call_desc.func_offset], eax
+    mov dword [cs:call_desc.arg_count], 2
+    
+    ; Call the 32-bit function
+    call call_runtime_func
+    
+    ; Get result
+    mov ax, [cs:call_desc.result]
+    
+    pop di
+    pop si
+    pop cx
+    pop bx
     pop bp
     retf
 
@@ -1389,6 +1399,17 @@ call_runtime_func:
     mov eax, .return_from_32
     mov [cs:return_linear], eax
     
+    ; Calculate target function address: runtime_base + func_offset
+    mov eax, [cs:runtime_base]
+    add eax, [cs:call_desc.func_offset]
+    mov [cs:call_target], eax
+    
+    ; Get arg count for later
+    mov ecx, [cs:call_desc.arg_count]
+    cmp ecx, 4
+    ja .bad_args
+    mov [cs:call_arg_count], ecx
+    
     ; Switch to flat data segments
     mov ax, [cs:flat_ds]
     mov ds, ax
@@ -1401,11 +1422,17 @@ call_runtime_func:
     sub eax, 0x200                      ; Leave space (different from init_runtime)
     mov esp, eax
     
+    ; Stack layout (pushed in reverse):
+    ; [top]    = flat_cs (for our retf)
+    ; [top+4]  = trampoline_linear
+    ; [top+8]  = pm_cs (return selector)
+    ; [top+12] = return_linear (return offset)
+    ; [top+16] = call_target (32-bit func address)
+    ; [top+20] = arg_count
+    ; [top+24+] = args...
+    
     ; Push arguments from call_desc (right to left for cdecl)
-    ; First check arg count
-    mov ecx, [cs:call_desc.arg_count]
-    cmp ecx, 4
-    ja .bad_args
+    mov ecx, [cs:call_arg_count]
     test ecx, ecx
     jz .args_done
     
@@ -1425,12 +1452,18 @@ call_runtime_func:
     push dword [cs:call_desc.args + 0]
     
 .args_done:
+    ; Push arg_count
+    push dword [cs:call_arg_count]
+    
+    ; Push target address
+    push dword [cs:call_target]
+    
     ; Push return info
     push dword [cs:return_linear]
     movzx eax, word [cs:pm_cs]
     push eax
     
-    ; Push target info
+    ; Push target info for retf
     push dword [cs:trampoline_linear]
     movzx eax, word [cs:flat_cs]
     push eax
@@ -1480,36 +1513,96 @@ call_runtime_func:
 ; ============================================================================
 ; Generic 32-bit Trampoline
 ; ============================================================================
-; Stack on entry:
-;   [esp+0] = pm_cs (return selector)
-;   [esp+4] = return_linear (return offset)
-;   [esp+8...] = function arguments (if any)
+; Stack on entry after retf:
+;   [esp+0]  = pm_cs (return selector)
+;   [esp+4]  = return_linear (return offset)
+;   [esp+8]  = call_target (32-bit func address)
+;   [esp+12] = arg_count
+;   [esp+16+] = function arguments
 ;
 [BITS 32]
 trampoline_32_generic:
-    ; Calculate target address: runtime_base + func_offset
-    mov eax, [cs:runtime_base]
-    add eax, [cs:call_desc.func_offset]
+    ; Debug: print 'G' to confirm we're in generic trampoline
+    push eax
+    push edx
+    mov edx, 0x3FD
+.wait_g:
+    in al, dx
+    test al, 0x20
+    jz .wait_g
+    mov edx, 0x3F8
+    mov al, 'G'
+    out dx, al
+    pop edx
+    pop eax
     
-    ; Call the function
-    ; Arguments are already on stack above our return address
+    ; Stack on entry:
+    ;   [esp+0]  = pm_cs (return selector)
+    ;   [esp+4]  = return_linear (return offset)
+    ;   [esp+8]  = call_target (32-bit func address)
+    ;   [esp+12] = arg_count
+    ;   [esp+16+] = function arguments
+    
+    ; Save return info for later
+    mov esi, [esp+0]                    ; pm_cs
+    mov edi, [esp+4]                    ; return_linear
+    
+    ; Get target function and arg count
+    mov eax, [esp+8]                    ; call_target
+    mov ecx, [esp+12]                   ; arg_count
+    
+    ; We need to rearrange stack so args are at top for the call
+    ; Currently: [pm_cs][return_linear][call_target][arg_count][arg0][arg1]...
+    ; Need:      [arg0][arg1]... (with return info saved elsewhere)
+    
+    ; Skip the header to get to args
+    lea ebx, [esp+16]                   ; EBX = pointer to first arg
+    
+    ; Calculate new stack position (skip header, keep args)
+    ; We'll pop header and leave args
+    add esp, 16                         ; Now ESP points to arg0
+    
+    ; Debug: print 'C' before call
+    push eax
+    push edx
+    mov edx, 0x3FD
+.wait_c:
+    in al, dx
+    test al, 0x20
+    jz .wait_c
+    mov edx, 0x3F8
+    mov al, 'C'
+    out dx, al
+    pop edx
+    pop eax
+    
+    ; Call the function - args are now at [esp], [esp+4], etc.
     call eax
     
-    ; Clean up arguments
-    mov ecx, [cs:call_desc.arg_count]
-    shl ecx, 2                          ; *4 for 32-bit args
-    add esp, ecx
+    ; Debug: print 'r' after return
+    push eax
+    push edx
+    mov edx, 0x3FD
+.wait_r:
+    in al, dx
+    test al, 0x20
+    jz .wait_r
+    mov edx, 0x3F8
+    mov al, 'r'
+    out dx, al
+    pop edx
+    pop eax
     
-    ; Save return value
+    ; EAX = return value, save it
     mov ebx, eax
     
-    ; Set up far return
-    ; Stack: [esp+0]=pm_cs, [esp+4]=return_linear
-    mov ecx, [esp+4]                    ; return offset
-    mov edx, [esp+0]                    ; return selector
-    add esp, 8                          ; Remove them
-    push edx                            ; selector
-    push ecx                            ; offset
+    ; Clean up args from stack
+    shl ecx, 2                          ; arg_count * 4
+    add esp, ecx
+    
+    ; Set up far return using saved ESI (pm_cs) and EDI (return_linear)
+    push esi                            ; selector
+    push edi                            ; offset
     
     mov eax, ebx                        ; Restore return value
     o32 retf
@@ -2298,5 +2391,12 @@ call_desc:
 .arg_count:         dd 0                ; Number of 32-bit arguments (0-4)
 .args:              dd 0, 0, 0, 0       ; Up to 4 arguments
 .result:            dd 0                ; Return value
+
+; Calculated values for call_runtime_func
+call_target:        dd 0                ; Calculated target = runtime_base + func_offset
+call_arg_count:     dd 0                ; Copy of arg_count for use after segment switch
+
+; Stub function target (absolute 32-bit address)
+stub_target:        dd 0
 
 section .bss
