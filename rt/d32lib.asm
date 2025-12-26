@@ -49,10 +49,11 @@ HEAP_START      equ 0x500000    ; Heap starts after runtime
 HEAP_SIZE       equ 0xB00000    ; 11MB heap
 
 ; Runtime function offsets (from nm output)
-RT_START        equ 0x0000      ; _start at offset 0
-RT_LOAD_LIBRARY equ 0x1114      ; rt_load_library
-RT_GET_EXPORT   equ 0x111C      ; rt_get_export
-RT_ALLOC_CB     equ 0x1124      ; rt_alloc_callback
+RT_START            equ 0x0000      ; _start at offset 0
+RT_LOAD_LIBRARY     equ 0x106C      ; rt_load_library
+RT_GET_EXPORT_COUNT equ 0x1074      ; rt_get_export_count
+RT_GET_EXPORT       equ 0x10A4      ; rt_get_export (returns addr:index in EAX:EDX)
+RT_ALLOC_CB         equ 0x1160      ; rt_alloc_callback
 
 ; ============================================================================
 ; d32_init - Initialize D32 Runtime
@@ -240,18 +241,146 @@ d32_load:
     mov eax, [cs:xfer_linear]
     mov [cs:call_desc.args], eax
     
-    ; Call the runtime function
+    ; Call rt_load_library
     call call_runtime_func
     test ax, ax
     jnz .call_failed
     
-    ; Get result (library handle)
+    ; Get result (library handle, 1-based)
     mov eax, [cs:call_desc.result]
+    test eax, eax
+    jz .load_failed
+    
+    ; Save handle for later
+    mov [cs:temp_handle], ax
     
     DEBUG_PUTS msg_serial_load_result
     DEBUG_HEX16 ax
     DEBUG_CRLF
     
+    ; Get export count for this library
+    mov dword [cs:call_desc.func_offset], RT_GET_EXPORT_COUNT
+    mov dword [cs:call_desc.arg_count], 1
+    movzx eax, word [cs:temp_handle]
+    mov [cs:call_desc.args], eax
+    
+    call call_runtime_func
+    test ax, ax
+    jnz .call_failed
+    
+    ; Get export count
+    mov eax, [cs:call_desc.result]
+    test eax, eax
+    jz .no_exports                      ; No exports, skip thunk allocation
+    
+    ; Save export count in library table
+    movzx ebx, word [cs:temp_handle]
+    dec ebx                             ; Convert to 0-based index
+    shl bx, 1                           ; *2 for word array
+    mov [cs:lib_export_count + bx], ax
+    
+    DEBUG_PUTS msg_dbg_export_count
+    DEBUG_HEX16 ax
+    DEBUG_CRLF
+    
+    ; Calculate thunk memory size: export_count * THUNK_SIZE
+    ; Convert to paragraphs: (bytes + 15) / 16
+    movzx eax, ax
+    shl eax, 3                          ; *8 = THUNK_SIZE
+    add eax, 15
+    shr eax, 4                          ; /16 = paragraphs
+    test eax, eax
+    jz .no_exports                      ; Zero paragraphs, skip
+    
+    ; Allocate DOS memory for thunks (DPMI 0x0100)
+    mov bx, ax                          ; BX = paragraphs needed
+    mov ax, 0x0100
+    int 0x31
+    jc .alloc_failed
+    
+    ; AX = segment, DX = selector (DATA selector)
+    ; We need a CODE selector to execute thunks
+    
+    ; Save the data selector and segment temporarily
+    mov [cs:temp_data_sel], dx
+    mov [cs:temp_rm_seg], ax
+    
+    ; Calculate linear address
+    movzx eax, ax
+    shl eax, 4                          ; segment * 16 = linear base
+    mov [cs:temp_thunk_linear], eax
+    
+    ; Allocate a new LDT descriptor (DPMI 0x0000)
+    mov ax, 0x0000
+    mov cx, 1                           ; Request 1 descriptor
+    int 0x31
+    jc .alias_failed
+    
+    ; AX = base selector (first of CX allocated)
+    mov [cs:temp_code_sel], ax
+    
+    ; Set segment base address (DPMI 0x0007)
+    ; BX = selector, CX:DX = 32-bit linear base address
+    mov eax, [cs:temp_thunk_linear]
+    mov dx, ax                          ; DX = low 16 bits
+    shr eax, 16
+    mov cx, ax                          ; CX = high 16 bits
+    mov bx, [cs:temp_code_sel]          ; BX = selector
+    mov ax, 0x0007
+    int 0x31
+    jc .alias_failed_free
+    
+    ; Set segment limit (DPMI 0x0008)
+    ; BX = selector, CX:DX = 32-bit limit
+    mov bx, [cs:temp_code_sel]
+    xor cx, cx                          ; High word = 0
+    mov dx, 0x0FFF                      ; 4KB - 1 limit (byte granular)
+    mov ax, 0x0008
+    int 0x31
+    jc .alias_failed_free
+    
+    ; Set segment access rights (DPMI 0x0009)
+    ; For 16-bit code segment, readable, non-conforming:
+    ; Access byte for ring 3: 0xFA (P=1, DPL=3, S=1, Type=1010)
+    ; Extended: 0x00 (16-bit, byte granular)
+    mov bx, [cs:temp_code_sel]
+    mov cl, 0xFA                        ; Present, DPL=3, code segment, readable
+    mov ch, 0x00                        ; 16-bit, byte granular
+    mov ax, 0x0009
+    int 0x31
+    jc .alias_failed_free
+    
+    ; AX = code selector we created
+    mov ax, [cs:temp_code_sel]
+    
+    ; Save in library table
+    movzx ebx, word [cs:temp_handle]
+    dec ebx
+    
+    ; Save segment and selectors (word array, bx*2)
+    push bx
+    shl bx, 1
+    mov cx, [cs:temp_rm_seg]
+    mov [cs:lib_thunk_seg + bx], cx     ; RM segment
+    mov [cs:lib_thunk_sel + bx], ax     ; Code selector (for execution)
+    ; Also save the data selector for writing
+    mov cx, [cs:temp_data_sel]
+    mov [cs:lib_thunk_data_sel + bx], cx ; Data selector (for writing)
+    pop bx
+    
+    ; Calculate and save linear address (dword array, bx*4)
+    movzx eax, word [cs:temp_rm_seg]
+    shl eax, 4                          ; segment * 16 = linear
+    shl bx, 2
+    mov [cs:lib_thunk_linear + bx], eax
+    
+    DEBUG_PUTS msg_dbg_thunk_alloc
+    DEBUG_HEX16 [cs:temp_handle]
+    DEBUG_CRLF
+    
+.no_exports:
+    ; Return the library handle
+    mov ax, [cs:temp_handle]
     jmp .done
 
 .not_init:
@@ -259,10 +388,38 @@ d32_load:
     DEBUG_PUTS msg_not_init
     xor ax, ax
     jmp .done
+
+.load_failed:
+    DEBUG_PUTS msg_serial_err
+    DEBUG_PUTS msg_load_fail
+    xor ax, ax
+    jmp .done
     
 .call_failed:
     DEBUG_PUTS msg_serial_err
     DEBUG_PUTS msg_call_fail
+    xor ax, ax
+    jmp .done
+
+.alias_failed_free:
+    ; Free the code selector we allocated (DPMI 0x0001)
+    mov bx, [cs:temp_code_sel]
+    mov ax, 0x0001
+    int 0x31                            ; Ignore errors
+    ; Fall through
+
+.alias_failed:
+    ; Free the allocated DOS memory since we couldn't make a code selector
+    mov dx, [cs:temp_data_sel]
+    mov ax, 0x0101
+    int 0x31                            ; Ignore errors
+    ; Fall through to alloc_failed
+
+.alloc_failed:
+    DEBUG_PUTS msg_serial_err
+    DEBUG_PUTS msg_thunk_alloc_fail
+    ; Library loaded but thunks failed - unload library?
+    ; For now, just return 0
     xor ax, ax
     
 .done:
@@ -288,6 +445,7 @@ d32_load:
 d32_get_func:
     push bp
     mov bp, sp
+    push bx
     push cx
     push si
     push di
@@ -322,6 +480,7 @@ d32_get_func:
     
 .copy_done:
     ; Call rt_get_export(handle, name)
+    ; Returns 64-bit: (index << 32) | address
     mov dword [cs:call_desc.func_offset], RT_GET_EXPORT
     mov dword [cs:call_desc.arg_count], 2
     movzx eax, word [cs:temp_handle]
@@ -333,7 +492,14 @@ d32_get_func:
     test ax, ax
     jnz .call_failed
     
-    ; Check if function was found
+    ; rt_get_export returns 64-bit value
+    ; call_desc.result has low 32 bits (address)
+    ; We need to get high 32 bits (index) from call_result_hi
+    ; Actually, in cdecl 64-bit return: EAX=low, EDX=high
+    ; The trampoline saved EAX to call_desc.result, we need EDX too
+    
+    ; For now, use the simpler approach: store in callback table
+    ; Get the address from result
     mov eax, [cs:call_desc.result]
     test eax, eax
     jz .func_not_found
@@ -346,15 +512,89 @@ d32_get_func:
     DEBUG_HEX16 [cs:temp_func_addr]
     DEBUG_CRLF
     
-    ; For now, return a PM thunk instead of DPMI callback
-    ; Store the function address for the stub to use
-    mov eax, [cs:temp_func_addr]
-    mov [cs:stub_target], eax
+    ; Allocate callback slot
+    movzx ebx, word [cs:callback_count]
+    cmp bx, MAX_CALLBACKS
+    jae .cb_table_full
     
-    ; Return pm_cs:stub_func as the callable address
-    ; This is a PM far pointer that the caller can call directly
-    mov ax, stub_func
-    mov dx, [cs:pm_cs]
+    ; Store function address in callback table
+    mov eax, [cs:temp_func_addr]
+    mov [cs:callback_targets + ebx*4], eax
+    
+    ; Increment callback count
+    inc word [cs:callback_count]
+    
+    ; Calculate thunk address
+    ; Thunk memory is per-library at lib_thunk_linear[handle-1]
+    ; Each thunk is 8 bytes
+    ; Thunk code: mov ax, <index> (3 bytes) + jmp far stub_dispatch (5 bytes)
+    movzx ecx, word [cs:temp_handle]
+    dec ecx                             ; 0-based index
+    
+    ; Get thunk selector for this library
+    shl cx, 1                           ; *2 for word array
+    mov dx, [cs:lib_thunk_sel + ecx]
+    test dx, dx
+    jz .no_thunk_mem
+    
+    ; Get thunk linear address
+    shr cx, 1
+    shl cx, 2                           ; *4 for dword array
+    mov edi, [cs:lib_thunk_linear + ecx]
+    
+    ; Get export index within this library
+    ; For now, we track it in callback_count (global index)
+    ; TODO: Track per-library export index
+    ; Use callback slot as the index for now
+    movzx eax, word [cs:callback_count]
+    dec eax                             ; The slot we just used
+    
+    ; Calculate thunk offset within library's thunk memory
+    ; We need per-library tracking, for now just use global callback index
+    ; This is a simplification - ideally track exports per library
+    
+    ; Write thunk code at thunk address
+    ; ES:DI = destination (use DATA selector for writing)
+    movzx ecx, word [cs:temp_handle]
+    dec ecx
+    shl cx, 1
+    mov ax, [cs:lib_thunk_data_sel + ecx] ; Use DATA selector to write
+    mov es, ax
+    
+    ; Calculate offset within thunk memory
+    ; Each library can have multiple exports, use a counter
+    ; For simplicity, use global callback index * 8
+    movzx edi, word [cs:callback_count]
+    dec edi
+    shl edi, 3                          ; *8 = thunk size
+    and di, 0x0FFF                      ; Keep within 4KB segment
+    
+    ; Write thunk code:
+    ; B8 XX XX       mov ax, <callback_index>
+    ; EA XX XX YY YY jmp far pm_cs:stub_dispatch
+    
+    mov al, 0xB8                        ; mov ax, imm16
+    stosb
+    movzx ax, word [cs:callback_count]
+    dec ax                              ; callback index
+    stosw
+    
+    mov al, 0xEA                        ; jmp far ptr
+    stosb
+    mov ax, stub_dispatch               ; offset
+    stosw
+    mov ax, [cs:pm_cs]                  ; segment
+    stosw
+    
+    ; Return thunk address: lib_thunk_sel (CODE selector):thunk_offset
+    movzx ecx, word [cs:temp_handle]
+    dec ecx
+    shl cx, 1
+    mov dx, [cs:lib_thunk_sel + ecx]    ; segment
+    
+    movzx ax, word [cs:callback_count]
+    dec ax
+    shl ax, 3                           ; *8 = thunk offset
     
     DEBUG_PUTS msg_serial_func_result
     DEBUG_HEX16 dx
@@ -385,7 +625,14 @@ d32_get_func:
     xor dx, dx
     jmp .done
 
-.cb_alloc_failed:
+.no_thunk_mem:
+    DEBUG_PUTS msg_serial_err
+    DEBUG_PUTS msg_no_thunk
+    xor ax, ax
+    xor dx, dx
+    jmp .done
+
+.cb_table_full:
     DEBUG_PUTS msg_serial_err
     DEBUG_PUTS msg_cb_alloc_fail
     xor ax, ax
@@ -396,10 +643,79 @@ d32_get_func:
     pop di
     pop si
     pop cx
+    pop bx
     pop bp
     ret
 
-; Stub function - PM thunk that calls the 32-bit target function
+; ============================================================================
+; stub_dispatch - Dispatch function called by generated thunks
+;
+; Called by thunks via: jmp far pm_cs:stub_dispatch
+; Thunk sets AX = callback index before jumping
+;
+; Stack on entry (from original far call to thunk):
+;   [sp+0] = return offset
+;   [sp+2] = return segment
+;   [sp+4] = arg1
+;   [sp+6] = arg2
+; ============================================================================
+stub_dispatch:
+    push bp
+    mov bp, sp
+    push bx
+    push cx
+    push si
+    push di
+    
+    ; AX = callback index (set by thunk)
+    ; Look up target address
+    movzx eax, ax
+    cmp ax, MAX_CALLBACKS
+    jae .bad_index
+    
+    mov eax, [cs:callback_targets + eax*4]
+    test eax, eax
+    jz .bad_index
+    
+    ; Store target for call_runtime_func
+    mov [cs:stub_target], eax
+    
+    ; Get arguments from stack (16-bit values, zero-extend to 32-bit)
+    ; Stack: [bp][ret_off][ret_seg][arg1][arg2]
+    movzx eax, word [bp+6]              ; arg1
+    mov [cs:call_desc.args], eax
+    movzx eax, word [bp+8]              ; arg2
+    mov [cs:call_desc.args + 4], eax
+    
+    ; Set up call descriptor
+    mov eax, [cs:stub_target]
+    sub eax, [cs:runtime_base]          ; Convert to offset
+    mov [cs:call_desc.func_offset], eax
+    mov dword [cs:call_desc.arg_count], 2
+    
+    ; Call the 32-bit function
+    call call_runtime_func
+    
+    ; Get result
+    mov ax, [cs:call_desc.result]
+    
+    pop di
+    pop si
+    pop cx
+    pop bx
+    pop bp
+    retf
+
+.bad_index:
+    xor ax, ax
+    pop di
+    pop si
+    pop cx
+    pop bx
+    pop bp
+    retf
+
+; Stub function - PM thunk that calls the 32-bit target function (LEGACY)
 ; Called via FAR call with 2 word arguments on stack
 ; Stack: [bp][ret_off][ret_seg][arg1][arg2]
 ;        bp+0 bp+2    bp+4    bp+6   bp+8
@@ -447,12 +763,53 @@ stub_func:
 d32_unload:
     push bp
     mov bp, sp
+    push cx
+    push dx
     
     cmp byte [cs:d32_initialized], 1
     jne .not_init
     
     mov [cs:temp_handle], bx
-    ; TODO: Call 32-bit unload
+    
+    ; Validate handle
+    test bx, bx
+    jz .not_init
+    cmp bx, MAX_LIBRARIES
+    ja .not_init
+    
+    ; Free thunk memory for this library
+    movzx ecx, bx
+    dec ecx                             ; 0-based index
+    shl cx, 1                           ; *2 for word array
+    
+    ; First, free the code selector alias (DPMI 0x0001)
+    mov bx, [cs:lib_thunk_sel + ecx]
+    test bx, bx
+    jz .no_code_sel
+    mov ax, 0x0001                      ; Free LDT descriptor
+    int 0x31
+    ; Ignore errors
+.no_code_sel:
+    
+    ; Then, free the DOS memory using the data selector (DPMI 0x0101)
+    mov dx, [cs:lib_thunk_data_sel + ecx]
+    test dx, dx
+    jz .no_thunk_to_free
+    mov ax, 0x0101
+    int 0x31
+    ; Ignore errors
+    
+    ; Clear the table entries
+    mov word [cs:lib_thunk_sel + ecx], 0
+    mov word [cs:lib_thunk_data_sel + ecx], 0
+    mov word [cs:lib_thunk_seg + ecx], 0
+    shr cx, 1
+    shl cx, 2                           ; *4 for dword array
+    mov dword [cs:lib_thunk_linear + ecx], 0
+    
+.no_thunk_to_free:
+    ; TODO: Call 32-bit unload to free library memory
+    ; For now, just return success
     xor ax, ax
     jmp .done
 
@@ -460,6 +817,8 @@ d32_unload:
     mov ax, -1
     
 .done:
+    pop dx
+    pop cx
     pop bp
     ret
 
@@ -1543,7 +1902,7 @@ trampoline_32_generic:
     ;   [esp+12] = arg_count
     ;   [esp+16+] = function arguments
     
-    ; Save return info for later
+    ; Save return info for later (ESI, EDI are callee-saved in cdecl)
     mov esi, [esp+0]                    ; pm_cs
     mov edi, [esp+4]                    ; return_linear
     
@@ -1556,11 +1915,12 @@ trampoline_32_generic:
     ; Need:      [arg0][arg1]... (with return info saved elsewhere)
     
     ; Skip the header to get to args
-    lea ebx, [esp+16]                   ; EBX = pointer to first arg
-    
-    ; Calculate new stack position (skip header, keep args)
-    ; We'll pop header and leave args
     add esp, 16                         ; Now ESP points to arg0
+    
+    ; Save arg_count in EBP (callee-saved in cdecl)
+    ; We'll use EBP to hold arg_count across the call
+    push ebp
+    mov ebp, ecx                        ; Save arg_count in EBP
     
     ; Debug: print 'C' before call
     push eax
@@ -1575,6 +1935,18 @@ trampoline_32_generic:
     out dx, al
     pop edx
     pop eax
+    
+    ; Stack now: [saved_ebp][arg0][arg1]...
+    ; But cdecl expects args at [esp], we have them at [esp+4]
+    ; Two options: 
+    ; 1. Accept the extra 4 bytes overhead (args at wrong offset)
+    ; 2. Restructure to save EBP elsewhere
+    ; Let's try option 2: save/restore EBP around just the call
+    
+    ; Restore EBP temporarily, save arg_count elsewhere
+    ; Use EBX since it's also callee-saved
+    pop ebp                             ; Restore original EBP
+    mov ebx, ecx                        ; Save arg_count in EBX
     
     ; Call the function - args are now at [esp], [esp+4], etc.
     call eax
@@ -1593,10 +1965,13 @@ trampoline_32_generic:
     pop edx
     pop eax
     
-    ; EAX = return value, save it
-    mov ebx, eax
+    ; EAX = return value
+    ; EBX = arg_count (preserved by callee per cdecl)
+    ; ESI = pm_cs (preserved)
+    ; EDI = return_linear (preserved)
     
     ; Clean up args from stack
+    mov ecx, ebx                        ; Get arg_count back
     shl ecx, 2                          ; arg_count * 4
     add esp, ecx
     
@@ -1604,7 +1979,6 @@ trampoline_32_generic:
     push esi                            ; selector
     push edi                            ; offset
     
-    mov eax, ebx                        ; Restore return value
     o32 retf
 
 [BITS 16]
@@ -2288,6 +2662,13 @@ msg_call_fail:          db "runtime call failed", 13, 10, 0
 msg_func_not_found:     db "function not found", 13, 10, 0
 msg_cb_alloc_fail:      db "callback alloc failed", 13, 10, 0
 msg_serial_export_found: db "[D32] Export found at ", 0
+msg_load_fail:          db "library load failed", 13, 10, 0
+msg_thunk_alloc_fail:   db "thunk alloc failed", 13, 10, 0
+msg_dbg_export_count:   db "[D32] Export count: ", 0
+msg_dbg_thunk_alloc:    db "[D32] Thunks allocated for lib ", 0
+msg_dbg_thunk_write:    db "[D32] Writing thunk for lib ", 0
+msg_no_thunk:           db "no thunk memory", 13, 10, 0
+msg_cb_full:            db "callback table full", 13, 10, 0
 
 ; Runtime loading messages
 msg_serial_load_rt:     db "[D32] Loading RUNTIME.BIN...", 13, 10, 0
@@ -2396,7 +2777,32 @@ call_desc:
 call_target:        dd 0                ; Calculated target = runtime_base + func_offset
 call_arg_count:     dd 0                ; Copy of arg_count for use after segment switch
 
-; Stub function target (absolute 32-bit address)
+; Per-library thunk tracking (MAX_LIBRARIES = 16)
+MAX_LIBRARIES       equ 16
+THUNK_SIZE          equ 8               ; 8 bytes per thunk
+
+lib_thunk_seg:      times MAX_LIBRARIES dw 0   ; DOS segment for thunk memory
+lib_thunk_sel:      times MAX_LIBRARIES dw 0   ; PM CODE selector (for execution)
+lib_thunk_data_sel: times MAX_LIBRARIES dw 0   ; PM DATA selector (for writing)
+lib_thunk_linear:   times MAX_LIBRARIES dd 0   ; Linear address of thunk memory
+lib_export_count:   times MAX_LIBRARIES dw 0   ; Export count per library
+
+; Temporary storage for selector allocation
+temp_data_sel:      dw 0
+temp_rm_seg:        dw 0
+temp_code_sel:      dw 0
+temp_thunk_linear:  dd 0
+
+; Result from rt_get_export (64-bit: index in high 32, addr in low 32)
+export_result_lo:   dd 0                ; Function address (EAX)
+export_result_hi:   dd 0                ; Export index (EDX)
+
+; Stub function target - DEPRECATED, replaced by per-library thunks
 stub_target:        dd 0
+
+; Callback table for dynamic thunks
+MAX_CALLBACKS       equ 256
+callback_targets:   times MAX_CALLBACKS dd 0   ; Function addresses
+callback_count:     dw 0                        ; Number of allocated callbacks
 
 section .bss

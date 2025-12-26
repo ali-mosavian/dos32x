@@ -37,7 +37,8 @@ extern void *memset(void *s, int c, uint32_t n);
 
 /* Forward declarations for rt_* API */
 uint32_t rt_load_library(const char *filename);
-uint32_t rt_get_export(uint32_t handle, const char *name);
+uint32_t rt_get_export_count(uint32_t handle);
+uint64_t rt_get_export(uint32_t handle, const char *name);
 uint32_t rt_alloc_callback(uint32_t func_addr, uint32_t arg_count);
 
 /* Forward declarations for helper functions used in _start */
@@ -646,45 +647,7 @@ int d32_unload_library(uint32_t handle) {
     return 0;
 }
 
-/*
- * d32_get_export - Get address of an exported function
- *
- * @param handle  Library handle (1-based)
- * @param name    Export name
- * @return        Function address, or 0 if not found
- */
-uint32_t d32_get_export(uint32_t handle, const char *name) {
-    if (handle == 0 || handle > MAX_LIBRARIES) {
-        return 0;
-    }
-    
-    d32_library_t *lib = &libraries[handle - 1];
-    if (!lib->loaded) {
-        return 0;
-    }
-    
-    if (lib->export_count == 0) {
-        return 0;
-    }
-    
-    /* Parse export table */
-    uint8_t *export_ptr = (uint8_t *)(lib->file_base + lib->export_offset);
-    
-    for (uint16_t i = 0; i < lib->export_count; i++) {
-        d32_export_t *exp = (d32_export_t *)export_ptr;
-        const char *exp_name = (const char *)(export_ptr + 8);
-        
-        if (strcmp(name, exp_name) == 0) {
-            /* Found it - return code_base + offset */
-            return lib->code_base + exp->offset;
-        }
-        
-        /* Move to next export */
-        export_ptr += 8 + exp->namelen;
-    }
-    
-    return 0;
-}
+/* d32_get_export removed - functionality merged into rt_get_export */
 
 /* External: allocate DOS memory */
 extern int _dos_alloc(uint32_t paragraphs);
@@ -826,11 +789,65 @@ uint32_t rt_load_library(const char *filename) {
 }
 
 /*
- * rt_get_export - Get address of exported function
- * Wrapper for d32_get_export
+ * rt_get_export_count - Get number of exports in a library
+ * 
+ * @param handle  Library handle (1-based)
+ * @return        Export count, or 0 on error
  */
-uint32_t rt_get_export(uint32_t handle, const char *name) {
-    return d32_get_export(handle, name);
+uint32_t rt_get_export_count(uint32_t handle) {
+    if (handle == 0 || handle > MAX_LIBRARIES) {
+        return 0;
+    }
+    
+    d32_library_t *lib = &libraries[handle - 1];
+    if (!lib->loaded) {
+        return 0;
+    }
+    
+    return lib->export_count;
+}
+
+/*
+ * rt_get_export - Get address and index of exported function
+ * 
+ * @param handle  Library handle (1-based)
+ * @param name    Export name
+ * @return        64-bit value: (index << 32) | address
+ *                Returns 0 if not found
+ *                Caller reads EAX for address, EDX for index
+ */
+uint64_t rt_get_export(uint32_t handle, const char *name) {
+    if (handle == 0 || handle > MAX_LIBRARIES) {
+        return 0;
+    }
+    
+    d32_library_t *lib = &libraries[handle - 1];
+    if (!lib->loaded) {
+        return 0;
+    }
+    
+    if (lib->export_count == 0) {
+        return 0;
+    }
+    
+    /* Parse export table */
+    uint8_t *export_ptr = (uint8_t *)(lib->file_base + lib->export_offset);
+    
+    for (uint16_t i = 0; i < lib->export_count; i++) {
+        d32_export_t *exp = (d32_export_t *)export_ptr;
+        const char *exp_name = (const char *)(export_ptr + 8);
+        
+        if (strcmp(name, exp_name) == 0) {
+            /* Found it - return code_base + offset in low 32, index in high 32 */
+            uint32_t addr = lib->code_base + exp->offset;
+            return ((uint64_t)i << 32) | addr;
+        }
+        
+        /* Move to next export */
+        export_ptr += 8 + exp->namelen;
+    }
+    
+    return 0;
 }
 
 /* External callback functions from thunk.asm (with underscore names) */
