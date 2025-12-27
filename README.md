@@ -5,13 +5,14 @@ D32 acts as a bridge allowing real-mode DOS programs to load and call 32-bit lib
 
 ## Why D32? Modern GCC for DOS
 
-D32 enables you to write DOS programs using **modern GCC** (any version supporting `-m32`) instead of legacy 16-bit compilers like Turbo C or Watcom. This means:
+D32 enables you to write DOS programs using **modern GCC** (any version supporting `-m32`) instead of legacy 16-bit compilers like Turbo C or Watcom—and without the complexity of DJGPP. This means:
 
 - **Modern C standards** - Use C99, C11, or even C17 features
-- **Modern tooling** - Use your regular development environment, debuggers, and build systems
+- **Latest GCC optimizations** - Benefit from decades of compiler improvements
+- **No DJGPP required** - Use standard `x86_64-elf-gcc` cross-compiler, not a special DOS port
 - **Cross-compilation** - Develop on macOS, Linux, or Windows; run in DOS/DOSBox
 - **Full 32-bit flat memory model** - Access up to 16MB of memory with simple pointers
-- **Standard ELF toolchain** - `x86_64-elf-gcc` produces standard ELF objects, converted to D32 format
+- **Minimal runtime** - Small loader (~2.5KB) + runtime (~19KB), no massive libc
 
 ```
     ┌──────────────────────────────────────────────────────────────────┐
@@ -50,16 +51,18 @@ D32 enables you to write DOS programs using **modern GCC** (any version supporti
     └──────────────────────────────────────────────────────────────────┘
 ```
 
-### Comparison with Traditional DOS Development
+### Comparison with Other DOS Development Options
 
-| Feature | Traditional (Turbo C, Watcom) | D32 + Modern GCC |
-|---------|-------------------------------|------------------|
-| C Standard | C89 (1989) | C17+ (2017+) |
-| Memory Model | 16-bit segmented, 640KB | 32-bit flat, 16MB+ |
-| Compiler | DOS-only, abandoned | Active, cross-platform |
-| Debugging | DOS debuggers only | GDB, modern tools |
-| Build System | Make for DOS | CMake, Ninja, etc. |
-| Editor/IDE | DOS editors | VS Code, vim, any |
+| Feature | Turbo C / Watcom | DJGPP | D32 + Modern GCC |
+|---------|------------------|-------|------------------|
+| C Standard | C89 (1989) | C99 (GCC 4.x era) | C17+ (2017+) |
+| GCC Version | N/A | 4.x - 7.x (patched) | Any modern (13.x+) |
+| Memory Model | 16-bit, 640KB | 32-bit flat | 32-bit flat, 16MB+ |
+| Runtime Size | Small | Large (~500KB+) | Minimal (~22KB) |
+| Cross-compile | No | Complex setup | Simple (`brew install`) |
+| Host OS | DOS only | DOS or cross | macOS/Linux/Windows |
+| Maintenance | Abandoned | Minimal updates | Standard GCC |
+| DPMI Host | N/A | CWSDPMI | CWSDPMI |
 
 ## Architecture Overview
 
