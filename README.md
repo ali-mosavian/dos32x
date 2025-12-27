@@ -11,7 +11,7 @@ D32 enables you to write DOS programs using **modern GCC** (any version supporti
 - **Latest GCC optimizations** - Benefit from decades of compiler improvements
 - **No DJGPP required** - Use standard `x86_64-elf-gcc` cross-compiler, not a special DOS port
 - **Cross-compilation** - Develop on macOS, Linux, or Windows; run in DOS/DOSBox
-- **Full 32-bit flat memory model** - Access up to 16MB of memory with simple pointers
+- **Full 32-bit flat memory model** - Access all available extended memory with simple pointers
 - **Minimal runtime** - Small loader (~2.5KB) + runtime (~19KB), no massive libc
 
 ```
@@ -57,7 +57,7 @@ D32 enables you to write DOS programs using **modern GCC** (any version supporti
 |---------|------------------|-------|------------------|
 | C Standard | C89 (1989) | C99 (GCC 4.x era) | C17+ (2017+) |
 | GCC Version | N/A | 4.x - 7.x (patched) | Any modern (13.x+) |
-| Memory Model | 16-bit, 640KB | 32-bit flat | 32-bit flat, 16MB+ |
+| Memory Model | 16-bit, 640KB | 32-bit flat | 32-bit flat (4GB addressable) |
 | Runtime Size | Small | Large (~500KB+) | Minimal (~22KB) |
 | Cross-compile | No | Complex setup | Simple (`brew install`) |
 | Host OS | DOS only | DOS or cross | macOS/Linux/Windows |
@@ -423,7 +423,7 @@ The loader uses a minimal relocation format for bootstrapping:
     │  ┌─────────────────┐     ┌─────────────────────────────────┐       │
     │  │ d32_init()      │────►│ Detect DPMI, enter PM           │       │
     │  │                 │     │ Allocate flat selectors         │       │
-    │  └────────┬────────┘     │ Allocate extended memory (~16MB)│       │
+    │  └────────┬────────┘     │ Allocate extended memory        │       │
     │           │              └─────────────────────────────────┘       │
     │           ▼                                                         │
     │  ┌─────────────────┐     ┌─────────────────────────────────┐       │
