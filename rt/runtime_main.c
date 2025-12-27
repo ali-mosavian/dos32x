@@ -703,16 +703,51 @@ void d32_init_tsr(uint32_t heap_base, uint32_t heap_size) {
  *   _runtime_main(heap_base, heap_size, cmdline)
  * ========================================================================== */
 
-void _runtime_main(uint32_t heap_base, uint32_t heap_size, const char *cmdline) {
+/* Serial debug for early runtime debugging */
+static inline uint8_t rt_inb(uint16_t port) {
+    uint8_t val;
+    __asm__ volatile("inb %1, %0" : "=a"(val) : "dN"(port));
+    return val;
+}
+static inline void rt_outb(uint16_t port, uint8_t val) {
+    __asm__ volatile("outb %0, %1" : : "a"(val), "dN"(port));
+}
+static inline void rt_serial_putc(char c) {
+    while (!(rt_inb(0x3FD) & 0x20));
+    rt_outb(0x3F8, c);
+}
+static void rt_serial_puts(const char *s) {
+    while (*s) rt_serial_putc(*s++);
+}
+
+__attribute__((section(".text._runtime_main")))
+int _runtime_main(uint32_t heap_base, uint32_t heap_size, const char *cmdline) {
+    rt_serial_puts("\r\n*** RUNTIME ENTERED ***\r\n");
+    
     /* Initialize memory allocator */
+    rt_serial_puts("RT: malloc_init...\r\n");
     malloc_init((void *)heap_base, heap_size);
+    rt_serial_puts("RT: malloc_init done\r\n");
     
     /* Allocate DOS transfer buffer (4KB = 256 paragraphs) */
+    rt_serial_puts("RT: _dos_alloc...\r\n");
     int xfer_result = _dos_alloc(256);
+    rt_serial_puts("RT: _dos_alloc done\r\n");
     if (xfer_result != -1) {
+        rt_serial_puts("RT: dos_init_xfer...\r\n");
         uint16_t segment = xfer_result & 0xFFFF;
         uint32_t linear = (uint32_t)segment << 4;
         dos_init_xfer(linear, segment);
+        rt_serial_puts("RT: dos_init_xfer done\r\n");
+    } else {
+        rt_serial_puts("RT: _dos_alloc FAILED\r\n");
+    }
+    
+    /* In library mode (cmdline == NULL), skip console output and command parsing */
+    if (cmdline == (const char *)0) {
+        rt_serial_puts("RT: Library mode - ready\r\n");
+        /* Return 0 to indicate success - caller.com will use d32 library API */
+        return 0;
     }
     
     dos_puts("D32 Runtime v1.0\r\n");
@@ -727,7 +762,7 @@ void _runtime_main(uint32_t heap_base, uint32_t heap_size, const char *cmdline) 
     if (!filename) {
         dos_puts("Usage: d32load <file.d32>\r\n");
         dos_exit(1);
-        return;
+        return 1;
     }
     
     /* Allocate buffer for D32 file (use first part of heap) */
@@ -735,27 +770,27 @@ void _runtime_main(uint32_t heap_base, uint32_t heap_size, const char *cmdline) 
     if (!file_buffer) {
         dos_puts("Error: Cannot allocate file buffer\r\n");
         dos_exit(1);
-        return;
+        return 1;
     }
     
     /* Load D32 file */
     if (d32_load_file(filename, file_buffer) != 0) {
         dos_exit(1);
-        return;
+        return 1;
     }
     
     /* Apply relocations */
     if (d32_relocate() != 0) {
         dos_puts("Error: Relocation failed\r\n");
         dos_exit(1);
-        return;
+        return 1;
     }
     
     /* Resolve imports from runtime */
     if (d32_resolve_imports() != 0) {
         dos_puts("Error: Import resolution failed\r\n");
         dos_exit(1);
-        return;
+        return 1;
     }
     
     dos_puts("Entry: ");

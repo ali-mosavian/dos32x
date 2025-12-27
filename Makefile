@@ -2,9 +2,11 @@
 #
 # This Makefile builds:
 # 1. d32pack - Host tool to convert ELF .o files to D32 format
-# 2. d32load.com - DOS executable that loads and runs D32 files
-# 3. RUNTIME.D32 - C runtime loaded into extended memory
-# 4. Example D32 programs
+# 2. srelpack - Host tool to convert ELF .o files to SREL format
+# 3. d32load.com - DOS executable that loads and runs D32 files
+# 4. LOADER.SRL - Minimal loader (SREL format) that loads RUNTIME.D32
+# 5. RUNTIME.D32 - C runtime loaded into extended memory
+# 6. Example D32 programs
 #
 # Requirements:
 # - NASM (for assembly)
@@ -71,16 +73,19 @@ $(BUILD_DIR):
 # Host Tools
 # ============================================================================
 
-tools: $(BUILD_DIR)/d32pack
+tools: $(BUILD_DIR)/d32pack $(BUILD_DIR)/srelpack
 
 $(BUILD_DIR)/d32pack: $(TOOLS_DIR)/d32pack.c $(INCLUDE_DIR)/d32.h | $(BUILD_DIR)
 	$(HOST_CC) $(HOST_CFLAGS) -o $@ $<
 
+$(BUILD_DIR)/srelpack: $(TOOLS_DIR)/srelpack.c $(INCLUDE_DIR)/srel.h | $(BUILD_DIR)
+	$(HOST_CC) $(HOST_CFLAGS) -I$(TOOLS_DIR) -o $@ $<
+
 # ============================================================================
-# Runtime - d32load.com and RUNTIME.D32
+# Runtime - d32load.com, LOADER.SRL, and RUNTIME.D32
 # ============================================================================
 
-runtime: $(BUILD_DIR)/d32load.com $(BUILD_DIR)/RUNTIME.D32 $(BUILD_DIR)/RUNTIME.BIN $(BUILD_DIR)/d32lib.obj
+runtime: $(BUILD_DIR)/d32load.com $(BUILD_DIR)/LOADER.SRL $(BUILD_DIR)/RUNTIME.D32 $(BUILD_DIR)/d32lib.obj
 
 # Real mode stub (COM file)
 $(BUILD_DIR)/d32load.com: $(RT_DIR)/rmstub.asm $(INCLUDE_DIR)/d32defs.inc | $(BUILD_DIR)
@@ -132,16 +137,20 @@ $(BUILD_DIR)/RUNTIME.D32: $(BUILD_DIR)/runtime_linked.o $(BUILD_DIR)/d32pack
 	$(BUILD_DIR)/d32pack $< -o $@ -e _runtime_main
 
 # ============================================================================
-# RUNTIME.BIN - Flat binary at fixed address (new architecture)
+# LOADER.SRL - Minimal relocatable loader (SREL format)
 # ============================================================================
 
-# Link at fixed address 0x400000 for flat binary output
-$(BUILD_DIR)/runtime_flat.elf: $(RUNTIME_OBJS) $(RT_DIR)/runtime_flat.ld
-	$(CROSS_LD) $(CROSS_LDFLAGS) -T $(RT_DIR)/runtime_flat.ld -o $@ $(RUNTIME_OBJS)
+# Compile loader C code
+$(BUILD_DIR)/loader.o: $(RT_DIR)/loader.c $(INCLUDE_DIR)/d32.h | $(BUILD_DIR)
+	$(CROSS_CC) $(CROSS_CFLAGS) -c -o $@ $<
 
-# Convert to flat binary
-$(BUILD_DIR)/RUNTIME.BIN: $(BUILD_DIR)/runtime_flat.elf
-	$(OBJCOPY) -O binary $< $@
+# Link loader at address 0 (will be relocated by d32lib.asm)
+$(BUILD_DIR)/loader.elf: $(BUILD_DIR)/loader.o $(RT_DIR)/loader.ld
+	$(CROSS_LD) $(CROSS_LDFLAGS) -T $(RT_DIR)/loader.ld --emit-relocs -o $@ $<
+
+# Convert to SREL format
+$(BUILD_DIR)/LOADER.SRL: $(BUILD_DIR)/loader.elf $(BUILD_DIR)/srelpack
+	$(BUILD_DIR)/srelpack $< -o $@ -e _start
 
 # ============================================================================
 # Examples
@@ -263,10 +272,10 @@ test-tsr-visible: all $(BUILD_DIR)/vdump.com
 	python3 dosbox/test.py --tsr --visible
 
 # New architecture init test
-test-init: $(BUILD_DIR)/test_init.com $(BUILD_DIR)/RUNTIME.BIN $(BUILD_DIR)/vdump.com
+test-init: $(BUILD_DIR)/test_init.com $(BUILD_DIR)/LOADER.SRL $(BUILD_DIR)/RUNTIME.D32 $(BUILD_DIR)/vdump.com
 	python3 dosbox/test.py --init-test
 
-test-init-visible: $(BUILD_DIR)/test_init.com $(BUILD_DIR)/RUNTIME.BIN $(BUILD_DIR)/vdump.com
+test-init-visible: $(BUILD_DIR)/test_init.com $(BUILD_DIR)/LOADER.SRL $(BUILD_DIR)/RUNTIME.D32 $(BUILD_DIR)/vdump.com
 	python3 dosbox/test.py --init-test --visible
 
 # Bridge testing (TSR + caller.com + mathlib.d32)

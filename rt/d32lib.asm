@@ -1,11 +1,12 @@
-; D32 Library - Minimal Bootstrap for Fixed-Address Runtime
+; D32 Library - Two-Stage Bootstrap with SREL Loader
 ;
-; This library loads RUNTIME.BIN at fixed address 0x400000 and provides
-; a simple API for loading D32 libraries and calling their functions.
+; This library uses a two-stage architecture:
+; 1. LOADER.SRL - Minimal relocatable loader (SREL format)
+; 2. RUNTIME.D32 - Full runtime with library management
 ;
 ; Key features:
-; - No relocations needed for runtime (fixed address)
-; - Minimal code (~300 lines)
+; - No fixed address - both loader and runtime are relocatable
+; - Loader is tiny (~4KB) and uses simple SREL relocations
 ; - All complexity is in the C runtime
 ;
 ; Build: nasm -f obj -o d32lib.obj rt/d32lib.asm
@@ -44,16 +45,23 @@ global d32_exit
 ; Constants
 ; ============================================================================
 
-RUNTIME_ADDR    equ 0x400000    ; Fixed load address for RUNTIME.BIN
-HEAP_START      equ 0x500000    ; Heap starts after runtime
-HEAP_SIZE       equ 0xB00000    ; 11MB heap
+HEAP_SIZE       equ 0x1000000   ; 16MB heap (allocated dynamically)
 
-; Runtime function offsets (from nm output)
-RT_START            equ 0x0000      ; _start at offset 0
-RT_LOAD_LIBRARY     equ 0x106C      ; rt_load_library
-RT_GET_EXPORT_COUNT equ 0x1074      ; rt_get_export_count
-RT_GET_EXPORT       equ 0x10A4      ; rt_get_export (returns addr:index in EAX:EDX)
-RT_ALLOC_CB         equ 0x1160      ; rt_alloc_callback
+; SREL format constants (Simple RELocation format for loader)
+SREL_MAGIC      equ 0x5253      ; "SR" in little-endian
+SREL_HDR_SIZE   equ 12          ; sizeof(srel_header_t)
+
+; Loader entry point (after SREL relocation, loader._start is at offset 0)
+; The loader is called with: _start(heap_base, heap_size, rt_file_base, rt_file_size)
+LOADER_START    equ 0x0000      ; _start is first in SREL file
+
+; These offsets are the actual positions of runtime functions in RUNTIME.D32
+; IMPORTANT: Run `nm build/runtime_linked.o | grep rt_` to get current offsets
+; after any changes to runtime_main.c
+RT_LOAD_LIBRARY     equ 0x06EC      ; rt_load_library
+RT_GET_EXPORT_COUNT equ 0x06F4      ; rt_get_export_count
+RT_GET_EXPORT       equ 0x0724      ; rt_get_export (returns addr:index in EAX:EDX)
+RT_ALLOC_CB         equ 0x07E0      ; rt_alloc_callback
 
 ; ============================================================================
 ; d32_init - Initialize D32 Runtime
@@ -1259,7 +1267,7 @@ alloc_xfer_buffer:
     ret
 
 ; ============================================================================
-; Internal: Load RUNTIME.BIN at fixed address
+; Internal: Load LOADER.SRL and RUNTIME.D32
 ; ============================================================================
 
 load_runtime_bin:
@@ -1269,132 +1277,176 @@ load_runtime_bin:
     push si
     push di
     
-    DEBUG_PUTS msg_serial_load_rt
-    DEBUG_PUTC 'L'
+    DEBUG_PUTS msg_serial_load_loader
     
-    ; Step 1: Copy "RUNTIME.BIN" to xfer buffer
-    ; Use DS-relative copy since we're in 16-bit PM with DS pointing to our data
+    ; ========================================
+    ; Step 1: Load LOADER.SRL
+    ; ========================================
+    
+    ; Copy "LOADER.SRL" to xfer buffer
     push ds
     push es
-    
-    ; Set up DS to point to transfer buffer using selector
     mov ax, [cs:xfer_selector]
     mov es, ax
-    xor di, di                      ; ES:DI = xfer buffer at offset 0
-    
-    ; Source is DS:runtime_filename (DS already points to our data)
-    mov si, runtime_filename
-    
-    ; Copy filename to xfer buffer
-    mov cx, 12                      ; "RUNTIME.BIN" + null = 12 bytes
-.copy_fname:
+    xor di, di
+    mov si, loader_filename
+    mov cx, 11                      ; "LOADER.SRL" + null = 11 bytes
+.copy_loader_fname:
     lodsb
     stosb
-    loop .copy_fname
-    
+    loop .copy_loader_fname
     pop es
     pop ds
     
-    ; Debug: print what's in xfer buffer
-    DEBUG_PUTS msg_dbg_fname
-%ifdef D32_DEBUG
-    ; Read first 12 bytes from xfer using selector
-    push ds
-    mov ax, [cs:xfer_selector]
-    mov ds, ax
-    xor si, si
-.print_fname:
-    lodsb
-    test al, al
-    jz .fname_done
-    call _debug16_putc
-    jmp .print_fname
-.fname_done:
-    pop ds
-%endif
-    DEBUG_CRLF
-    
-    DEBUG_PUTC 'o'
-    
-    ; Step 2: Open file
+    ; Open LOADER.SRL
     call open_file_16
     cmp ax, -1
-    je .fail_open
+    je .fail_loader_open
     mov [cs:rt_file_handle], ax
     
     DEBUG_PUTS msg_serial_opened
     DEBUG_HEX16 ax
     DEBUG_CRLF
     
-    DEBUG_PUTC 's'
-    
-    ; Step 3: Get file size
+    ; Get file size
     mov bx, [cs:rt_file_handle]
     call get_file_size_16
     cmp ax, -1
-    je .fail_size
-    mov [cs:rt_file_size], ax
-    mov [cs:rt_file_size+2], dx
+    je .fail_loader_size
+    mov [cs:loader_file_size], ax
+    mov [cs:loader_file_size+2], dx
     
     DEBUG_PUTS msg_serial_size
     DEBUG_HEX16 dx
     DEBUG_HEX16 ax
     DEBUG_CRLF
     
-    DEBUG_PUTC 'r'
-    
-    ; Step 4: Read file into extended memory
-    ; EDI = flat 32-bit destination address
+    ; Read LOADER.SRL into extended memory
     mov bx, [cs:rt_file_handle]
-    mov cx, [cs:rt_file_size]       ; Low word
-    mov dx, [cs:rt_file_size+2]     ; High word
-    mov edi, [cs:ext_mem_addr]      ; 32-bit destination address
-    
+    mov cx, [cs:loader_file_size]
+    mov dx, [cs:loader_file_size+2]
+    mov edi, [cs:ext_mem_addr]
     call read_file_16
     cmp ax, -1
-    je .fail_read
+    je .fail_loader_read
     
-    ; Serial: bytes read
-    DEBUG_PUTS msg_serial_read
+    ; Close file
+    mov bx, [cs:rt_file_handle]
+    call close_file_16
+    
+    DEBUG_PUTS msg_serial_loader_loaded
+    
+    ; ========================================
+    ; Step 2: Parse SREL header and apply relocations
+    ; ========================================
+    
+    call apply_srel_relocs
+    test ax, ax
+    jnz .fail_srel
+    
+    ; ========================================
+    ; Step 3: Load RUNTIME.D32
+    ; ========================================
+    
+    DEBUG_PUTS msg_serial_load_rt
+    
+    ; Copy "RUNTIME.D32" to xfer buffer
+    push ds
+    push es
+    mov ax, [cs:xfer_selector]
+    mov es, ax
+    xor di, di
+    mov si, runtime_filename
+    mov cx, 12                      ; "RUNTIME.D32" + null = 12 bytes
+.copy_runtime_fname:
+    lodsb
+    stosb
+    loop .copy_runtime_fname
+    pop es
+    pop ds
+    
+    ; Open RUNTIME.D32
+    call open_file_16
+    cmp ax, -1
+    je .fail_runtime_open
+    mov [cs:rt_file_handle], ax
+    
+    DEBUG_PUTS msg_serial_opened
+    DEBUG_HEX16 ax
+    DEBUG_CRLF
+    
+    ; Get file size
+    mov bx, [cs:rt_file_handle]
+    call get_file_size_16
+    cmp ax, -1
+    je .fail_runtime_size
+    mov [cs:runtime_file_size], ax
+    mov [cs:runtime_file_size+2], dx
+    
+    DEBUG_PUTS msg_serial_size
     DEBUG_HEX16 dx
     DEBUG_HEX16 ax
     DEBUG_CRLF
     
-    DEBUG_PUTC 'c'
+    ; Calculate where to load RUNTIME.D32 (after loader, aligned to 16 bytes)
+    ; runtime_file_base = loader_base + loader_size (already aligned by apply_srel_relocs)
+    mov eax, [cs:loader_base]
+    add eax, [cs:loader_size]
+    add eax, 15
+    and eax, 0xFFFFFFF0             ; Align to 16 bytes
+    mov [cs:runtime_file_base], eax
     
-    ; Step 5: Close file
+    DEBUG_PUTS msg_serial_rt_at
+    DEBUG_HEX32 eax
+    DEBUG_CRLF
+    
+    ; Read RUNTIME.D32 into extended memory
+    mov bx, [cs:rt_file_handle]
+    mov cx, [cs:runtime_file_size]
+    mov dx, [cs:runtime_file_size+2]
+    mov edi, [cs:runtime_file_base]
+    call read_file_16
+    cmp ax, -1
+    je .fail_runtime_read
+    
+    ; Close file
     mov bx, [cs:rt_file_handle]
     call close_file_16
-    
-    ; Set runtime_base
-    mov eax, [cs:ext_mem_addr]
-    mov [cs:runtime_base], eax
     
     DEBUG_PUTS msg_serial_rt_ok
     
     xor ax, ax
     jmp .done
 
-.fail_open:
-    DEBUG_PUTS msg_serial_fail_open
-    DEBUG_PUTC 'O'
+.fail_loader_open:
+    DEBUG_PUTS msg_serial_fail_loader
     mov ax, 1
     jmp .done
-    
-.fail_size:
-    DEBUG_PUTS msg_serial_fail_size
+
+.fail_loader_size:
+.fail_loader_read:
     mov bx, [cs:rt_file_handle]
     call close_file_16
-    DEBUG_PUTC 'S'
+    DEBUG_PUTS msg_serial_fail_loader
     mov ax, 2
     jmp .done
-    
-.fail_read:
-    DEBUG_PUTS msg_serial_fail_read
+
+.fail_srel:
+    DEBUG_PUTS msg_serial_fail_srel
+    mov ax, 3
+    jmp .done
+
+.fail_runtime_open:
+    DEBUG_PUTS msg_serial_fail_open
+    mov ax, 4
+    jmp .done
+
+.fail_runtime_size:
+.fail_runtime_read:
     mov bx, [cs:rt_file_handle]
     call close_file_16
-    DEBUG_PUTC 'R'
-    mov ax, 3
+    DEBUG_PUTS msg_serial_fail_read
+    mov ax, 5
 
 .done:
     pop di
@@ -1409,7 +1461,145 @@ rt_file_handle: dw 0
 rt_file_size:   dd 0
 
 ; ============================================================================
-; Internal: Call runtime _start
+; Internal: Apply SREL relocations to loader
+;
+; SREL format:
+;   Header (12 bytes):
+;     magic:       2 bytes ("SR")
+;     entry:       2 bytes (entry offset)
+;     code_size:   4 bytes
+;     reloc_count: 4 bytes
+;   Reloc table:  reloc_count * 2 bytes (offsets)
+;   Code:         code_size bytes
+;
+; Relocations: For each offset, add loader_base to the 32-bit value at that offset.
+;
+; Returns: AX = 0 on success, non-zero on error
+; ============================================================================
+
+apply_srel_relocs:
+    push bx
+    push cx
+    push dx
+    push si
+    push di
+    
+    DEBUG_PUTS msg_serial_srel_start
+    
+    ; Get pointer to SREL file in extended memory
+    ; We need to use 32-bit addressing via flat selector
+    mov eax, [cs:ext_mem_addr]
+    
+    ; We'll work in 32-bit PM briefly using flat selectors
+    ; Save current segments
+    push ds
+    push es
+    
+    ; Load flat data selector
+    mov bx, [cs:flat_ds]
+    mov ds, bx
+    mov es, bx
+    
+    ; EAX = file base, read header
+    mov esi, eax
+    
+    ; Check magic
+    mov cx, [esi]                   ; magic
+    cmp cx, SREL_MAGIC
+    jne .bad_magic
+    
+    ; Read header fields
+    movzx edx, word [esi+2]         ; entry offset
+    mov [cs:loader_entry], dx
+    
+    mov ecx, [esi+4]                ; code_size
+    mov [cs:loader_size], ecx
+    
+    mov ebx, [esi+8]                ; reloc_count
+    
+    DEBUG_PUTS msg_serial_srel_hdr
+    DEBUG_HEX32 ecx                 ; code_size
+    DEBUG_PUTC ' '
+    DEBUG_HEX16 bx                  ; reloc_count (low word)
+    DEBUG_CRLF
+    
+    ; Calculate code offset = header_size + reloc_table_size
+    ; = 12 + reloc_count * 2
+    mov eax, ebx
+    shl eax, 1                      ; reloc_count * 2
+    add eax, SREL_HDR_SIZE          ; + 12
+    
+    ; loader_base = file_base + code_offset
+    mov edi, [cs:ext_mem_addr]
+    add edi, eax
+    mov [cs:loader_base], edi
+    
+    DEBUG_PUTS msg_serial_srel_code
+    DEBUG_HEX32 edi
+    DEBUG_CRLF
+    
+    ; Copy code section to its final location
+    ; Actually, for SREL the code stays in place - we just relocate it
+    ; (The code is already at file_base + code_offset)
+    
+    ; Apply relocations
+    ; ESI = file_base
+    ; EDI = loader_base (code start)
+    ; EBX = reloc_count
+    mov esi, [cs:ext_mem_addr]
+    add esi, SREL_HDR_SIZE          ; ESI = reloc table start
+    
+    test ebx, ebx
+    jz .no_relocs
+    
+    DEBUG_PUTS msg_serial_srel_relocs
+    
+.reloc_loop:
+    ; Read reloc offset (16-bit)
+    movzx eax, word [esi]
+    add esi, 2
+    
+    ; Patch location = loader_base + offset
+    mov ecx, edi
+    add ecx, eax
+    
+    ; Add loader_base to the 32-bit value at that location
+    add dword [ecx], edi
+    
+    dec ebx
+    jnz .reloc_loop
+    
+.no_relocs:
+    ; Restore segments
+    pop es
+    pop ds
+    
+    DEBUG_PUTS msg_serial_srel_done
+    
+    xor ax, ax
+    jmp .done_srel
+
+.bad_magic:
+    pop es
+    pop ds
+    DEBUG_PUTS msg_serial_srel_bad_magic
+    mov ax, 1
+
+.done_srel:
+    pop di
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    ret
+
+; ============================================================================
+; Internal: Call loader _start
+;
+; The loader is called with:
+;   _start(heap_base, heap_size, rt_file_base, rt_file_size)
+;
+; The loader will then load RUNTIME.D32 and call its _start.
 ; ============================================================================
 
 init_runtime:
@@ -1418,10 +1608,6 @@ init_runtime:
     push dx
     push si
     push di
-    
-    ; Save the runtime base
-    mov eax, [cs:ext_mem_addr]
-    mov [cs:runtime_base], eax
     
     ; Save 16-bit state
     mov [cs:saved_sp], sp
@@ -1468,20 +1654,31 @@ init_runtime:
     ; [esp+4]  = trampoline_linear
     ; [esp+8]  = pm_cs           (return selector)
     ; [esp+12] = return_linear   (return offset)
-    ; [esp+16] = runtime_base
+    ; [esp+16] = loader_base
     ; [esp+20] = heap_base
     ; [esp+24] = heap_size
+    ; [esp+28] = rt_file_base
+    ; [esp+32] = rt_file_size
+    
+    ; Push rt_file_size
+    push dword [cs:runtime_file_size]
+    
+    ; Push rt_file_base
+    push dword [cs:runtime_file_base]
     
     ; Push heap_size
     push dword [cs:heap_size_actual]
     
-    ; Push heap_base = ext_mem_addr + 64KB
-    mov eax, [cs:ext_mem_addr]
-    add eax, 0x10000
+    ; Push heap_base = ext_mem_addr + runtime_file_base + runtime_file_size (aligned)
+    ; Actually, heap starts after both loader and runtime file
+    mov eax, [cs:runtime_file_base]
+    add eax, [cs:runtime_file_size]
+    add eax, 0xFFF
+    and eax, 0xFFFFF000             ; Align to 4KB
     push eax
     
-    ; Push runtime_base
-    push dword [cs:ext_mem_addr]
+    ; Push loader_base
+    push dword [cs:loader_base]
     
     ; Push return address (for trampoline to retf back)
     push dword [cs:return_linear]
@@ -1529,6 +1726,10 @@ init_runtime:
     ; Return here after trampoline does far return
     ; NOTE: SS:ESP still points to extended memory!
     ; Don't use stack until we restore SS:SP
+    ; EAX contains return value from loader - MUST PRESERVE IT!
+    
+    ; Save return value in EBX (not used by debug code)
+    mov ebx, eax
     
     ; Debug without stack (clobbers AX, DX)
     mov dx, 0x3FD
@@ -1540,20 +1741,33 @@ init_runtime:
     mov al, 'Z'
     out dx, al
     
-    ; Restore 16-bit segments and stack
-    mov ax, [cs:pm_ds]
-    mov ds, ax
-    mov es, ax
+    ; Restore return value
+    mov eax, ebx
+    
+    ; Restore 16-bit segments and stack (use BX to preserve EAX)
+    mov bx, [cs:pm_ds]
+    mov ds, bx
+    mov es, bx
     
     ; Clear high bits of ESP before restoring SP
     ; (In 16-bit mode, mov sp only sets low 16 bits!)
     movzx esp, word [cs:saved_sp]
-    mov ss, ax                      ; SS must be set AFTER ESP is valid
+    mov ss, bx                      ; SS must be set AFTER ESP is valid
     
-    ; EAX contains return value from _start
+    ; EAX contains return value from _start (code_base or 0 on error)
     mov [cs:init_result], eax
     
+    ; Store code_base as runtime_base (for runtime function calls)
+    ; If 0, runtime init failed
+    test eax, eax
+    jz .loader_failed
+    mov [cs:runtime_base], eax
+    
     xor ax, ax                      ; Success
+    jmp .done
+    
+.loader_failed:
+    mov ax, 1                       ; Error
     jmp .done
 
 .fail:
@@ -1572,9 +1786,11 @@ init_runtime:
 ; Stack on entry after retf jump:
 ;   [esp+0]  = pm_cs (dword, return selector)
 ;   [esp+4]  = return_linear (return offset)
-;   [esp+8]  = runtime_base
+;   [esp+8]  = loader_base
 ;   [esp+12] = heap_base  
 ;   [esp+16] = heap_size
+;   [esp+20] = rt_file_base
+;   [esp+24] = rt_file_size
 ; ============================================================================
 [BITS 32]
 trampoline_32:
@@ -1592,9 +1808,9 @@ trampoline_32:
     pop edx
     pop eax
     
-    ; Get runtime_base from stack
-    mov eax, [esp+8]                ; runtime_base
-    add eax, RT_START               ; _start offset
+    ; Get loader_base from stack
+    mov eax, [esp+8]                ; loader_base
+    add eax, LOADER_START           ; _start offset (always 0 for SREL)
     
     ; Debug: print 'A' and the address we'll call
     push eax
@@ -1610,10 +1826,12 @@ trampoline_32:
     pop edx
     pop eax
     
-    ; Set up arguments for _start(heap_base, heap_size)
+    ; Set up arguments for loader._start(heap_base, heap_size, rt_file_base, rt_file_size)
     ; cdecl: push rightmost arg first
-    push dword [esp+16]             ; heap_size
-    push dword [esp+16]             ; heap_base (offset adjusted after first push)
+    push dword [esp+24]             ; rt_file_size
+    push dword [esp+24]             ; rt_file_base (offset adjusted after first push)
+    push dword [esp+24]             ; heap_size (offset adjusted after two pushes)
+    push dword [esp+24]             ; heap_base (offset adjusted after three pushes)
     
     ; Debug: print 'B' before call
     push eax
@@ -1629,9 +1847,9 @@ trampoline_32:
     pop edx
     pop eax
     
-    ; Call _start
+    ; Call loader._start
     call eax
-    add esp, 8                      ; Clean up arguments
+    add esp, 16                     ; Clean up 4 arguments
     
     ; Debug: print 'R' if we returned from _start
     push eax
@@ -1665,7 +1883,7 @@ trampoline_32:
     pop eax
     
     ; Return to 16-bit code
-    ; Stack is now: [esp+0]=pm_cs, [esp+4]=return_linear, [esp+8]=runtime_base, ...
+    ; Stack is now: [esp+0]=pm_cs, [esp+4]=return_linear, [esp+8]=loader_base, ...
     ; (args were cleaned up, debug pushes were popped)
     ; For o32 retf we need: [esp]=32-bit offset, [esp+4]=32-bit selector
     mov ecx, [esp+4]                ; return_linear (offset)
@@ -1694,7 +1912,8 @@ trampoline_32:
     pop edx
     pop eax
     
-    add esp, 20                     ; Skip pm_cs, return_linear, runtime_base, heap_base, heap_size
+    ; Skip: pm_cs, return_linear, loader_base, heap_base, heap_size, rt_file_base, rt_file_size
+    add esp, 28
     push edx                        ; selector (32-bit push)
     push ecx                        ; offset (32-bit push)
     ; Now: [esp]=offset, [esp+4]=selector
@@ -2024,9 +2243,12 @@ call_rt_load_library:
     loop .copy_name
 .copy_done:
     
-    ; Switch to 32-bit stack
+    ; Switch to 32-bit stack (use top of allocated memory)
     mov ss, [cs:flat_ds]
-    mov esp, HEAP_START + 0x10000
+    mov eax, [cs:ext_mem_addr]
+    add eax, [cs:heap_size_actual]
+    sub eax, 0x100
+    mov esp, eax
     
     ; Call rt_load_library(filename)
     push dword [cs:xfer_linear]
@@ -2091,9 +2313,12 @@ call_rt_get_func:
     loop .copy_fn
 .fn_done:
     
-    ; Switch to 32-bit
+    ; Switch to 32-bit stack (use top of allocated memory)
     mov ss, [cs:flat_ds]
-    mov esp, HEAP_START + 0x10000
+    mov eax, [cs:ext_mem_addr]
+    add eax, [cs:heap_size_actual]
+    sub eax, 0x100
+    mov esp, eax
     
     ; Call rt_get_export(handle, name)
     push dword [cs:xfer_linear]
@@ -2671,11 +2896,22 @@ msg_no_thunk:           db "no thunk memory", 13, 10, 0
 msg_cb_full:            db "callback table full", 13, 10, 0
 
 ; Runtime loading messages
-msg_serial_load_rt:     db "[D32] Loading RUNTIME.BIN...", 13, 10, 0
+msg_serial_load_loader: db "[D32] Loading LOADER.SRL...", 13, 10, 0
+msg_serial_load_rt:     db "[D32] Loading RUNTIME.D32...", 13, 10, 0
 msg_serial_opened:      db "[D32] File opened, handle=", 0
 msg_serial_size:        db "[D32] File size=", 0
 msg_serial_read:        db "[D32] Bytes read=", 0
 msg_serial_rt_ok:       db "[D32] Runtime loaded OK", 13, 10, 0
+msg_serial_rt_at:       db "[D32] Runtime at ", 0
+msg_serial_loader_loaded: db "[D32] Loader loaded, applying SREL relocs", 13, 10, 0
+msg_serial_fail_loader: db "[D32] FAIL: Cannot load LOADER.SRL", 13, 10, 0
+msg_serial_fail_srel:   db "[D32] FAIL: SREL relocation failed", 13, 10, 0
+msg_serial_srel_start:  db "[D32] SREL: parsing header...", 13, 10, 0
+msg_serial_srel_hdr:    db "[D32] SREL: code_size=", 0
+msg_serial_srel_code:   db "[D32] SREL: code at ", 0
+msg_serial_srel_relocs: db "[D32] SREL: applying relocs", 13, 10, 0
+msg_serial_srel_done:   db "[D32] SREL: done", 13, 10, 0
+msg_serial_srel_bad_magic: db "[D32] SREL: bad magic", 13, 10, 0
 msg_rt_skip:            db "[D32] Skipping runtime init (TODO)", 13, 10, 0
 msg_serial_fail_open:   db "[D32] FAIL: Cannot open RUNTIME.BIN", 13, 10, 0
 msg_serial_fail_size:   db "[D32] FAIL: Cannot get file size", 13, 10, 0
@@ -2707,8 +2943,9 @@ msg_dbg_read_seek_fail: db "[D32] seek FAILED", 0
 msg_dbg_read_seek2:     db "[D32] seek ES:DI=", 0
 msg_dbg_read_ok:        db "[D32] Read complete, bytes=", 0
 
-; Runtime filename
-runtime_filename: db "RUNTIME.BIN", 0
+; Loader and runtime filenames
+loader_filename:  db "LOADER.SRL", 0
+runtime_filename: db "RUNTIME.D32", 0
 
 ; State
 d32_initialized:    db 0
@@ -2751,6 +2988,16 @@ ext_mem_handle:     dd 0
 ext_mem_sel:        dw 0            ; Selector for extended memory block
 heap_size_actual:   dd 0
 runtime_base:       dd 0            ; Where runtime is actually loaded
+
+; SREL loader state
+loader_base:        dd 0            ; Where LOADER.SRL is loaded
+loader_size:        dd 0            ; Size of LOADER.SRL code
+loader_entry:       dw 0            ; Entry offset in loader
+loader_file_size:   dd 0            ; Total LOADER.SRL file size
+
+; Runtime D32 file (passed to loader)
+runtime_file_base:  dd 0            ; Where RUNTIME.D32 file is loaded
+runtime_file_size:  dd 0            ; Size of RUNTIME.D32 file
 mem_info:           times 12 dd 0   ; DPMI memory info buffer (48 bytes)
 
 ; DPMI real-mode call structure (52 bytes)

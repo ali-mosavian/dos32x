@@ -75,6 +75,21 @@ COM1_STATUS equ 0x3FD
     pop ax
 %endmacro
 
+; Print 32-bit value as hex
+; Usage: DEBUG_HEX32 eax
+%macro DEBUG_HEX32 1
+    push eax
+  %ifid %1
+    %if %1 != eax
+    mov eax, %1
+    %endif
+  %else
+    mov eax, %1
+  %endif
+    call _debug16_hex32
+    pop eax
+%endmacro
+
 ; Print 8-bit value as hex
 ; Usage: DEBUG_HEX8 al  or  DEBUG_HEX8 bl
 %macro DEBUG_HEX8 1
@@ -139,6 +154,9 @@ COM1_STATUS equ 0x3FD
 %endmacro
 
 %macro DEBUG_HEX16 1
+%endmacro
+
+%macro DEBUG_HEX32 1
 %endmacro
 
 %macro DEBUG_HEX8 1
@@ -249,6 +267,23 @@ _debug16_hex16:
     call _debug16_hex8
     
     pop ax
+    ret
+
+; Print EAX as 8-digit hex
+; Clobbers: nothing
+_debug16_hex32:
+    push eax
+    
+    ; High word first
+    shr eax, 16
+    call _debug16_hex16
+    
+    ; Low word
+    pop eax
+    push eax
+    call _debug16_hex16
+    
+    pop eax
     ret
 
 ; Print CR+LF

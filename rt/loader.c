@@ -1,318 +1,312 @@
 /*
- * D32 Loader
+ * D32 Minimal Loader
  *
- * Loads and relocates D32 binaries at runtime.
- * This code runs in 32-bit protected mode under DPMI.
+ * This is a tiny loader (~4KB) that bootstraps the main runtime.
+ * It is compiled to SREL format and can be loaded at any address.
  *
- * Note: This file is compiled with -ffreestanding and cannot use
- * standard library functions. All required functions are provided
- * by the micro libc or implemented inline.
+ * Features:
+ * - Self-contained (no libc dependencies)
+ * - Loads and relocates a D32 file (RUNTIME.D32)
+ * - Passes control to runtime's entry point
+ *
+ * The loader is called by d32lib.asm with:
+ *   _start(heap_base, heap_size, file_base, file_size)
+ *
+ * Where file_base points to RUNTIME.D32 already loaded in memory.
  */
 
 #include "../include/d32.h"
 
-/* Forward declarations of libc functions we'll use */
-extern void *memcpy(void *dest, const void *src, unsigned int n);
-extern void *memset(void *s, int c, unsigned int n);
-
-/* External assembly functions */
-extern void dos_print(const char *str);
-extern void *pm_alloc(unsigned int size);
-
 /* ========================================================================== */
-/* Loader State */
+/* Inline Helper Functions (no external dependencies)                          */
 /* ========================================================================== */
 
-/* Loaded D32 information */
-static struct {
-    uint32_t file_base;         /* Linear address of loaded D32 file */
-    uint32_t code_base;         /* Linear address of code in memory */
-    uint32_t data_base;         /* Linear address of data in memory */
-    uint32_t bss_base;          /* Linear address of BSS */
-    uint32_t entry_point;       /* Entry point address */
-    int loaded;                 /* Non-zero if loaded successfully */
-} d32_state;
+static void *memcpy_inline(void *dest, const void *src, uint32_t n) {
+    uint8_t *d = (uint8_t *)dest;
+    const uint8_t *s = (const uint8_t *)src;
+    while (n--) {
+        *d++ = *s++;
+    }
+    return dest;
+}
 
-/* ========================================================================== */
-/* Helper Functions */
-/* ========================================================================== */
+static void *memset_inline(void *s, int c, uint32_t n) {
+    uint8_t *p = (uint8_t *)s;
+    while (n--) {
+        *p++ = (uint8_t)c;
+    }
+    return s;
+}
 
-static void print_hex(uint32_t value) {
+/* Simple serial output for debugging (COM1 at 0x3F8) */
+static inline uint8_t inb(uint16_t port) {
+    uint8_t val;
+    __asm__ volatile("inb %1, %0" : "=a"(val) : "dN"(port));
+    return val;
+}
+
+static inline void outb(uint16_t port, uint8_t val) {
+    __asm__ volatile("outb %0, %1" : : "a"(val), "dN"(port));
+}
+
+static void serial_putc(char c) {
+    /* Wait for transmit buffer empty */
+    while ((inb(0x3FD) & 0x20) == 0);
+    outb(0x3F8, c);
+}
+
+static void serial_puts(const char *s) {
+    while (*s) {
+        serial_putc(*s++);
+    }
+}
+
+static void serial_hex(uint32_t val) {
     static const char hex[] = "0123456789ABCDEF";
-    char buf[12];
-    buf[0] = '0';
-    buf[1] = 'x';
-    for (int i = 0; i < 8; i++) {
-        buf[2 + i] = hex[(value >> (28 - i * 4)) & 0xF];
+    for (int i = 7; i >= 0; i--) {
+        serial_putc(hex[(val >> (i * 4)) & 0xF]);
     }
-    buf[10] = 0;
-    dos_print(buf);
-}
-
-static void print_dec(uint32_t value) {
-    char buf[12];
-    char *p = buf + 11;
-    *p = 0;
-    if (value == 0) {
-        *--p = '0';
-    } else {
-        while (value) {
-            *--p = '0' + (value % 10);
-            value /= 10;
-        }
-    }
-    dos_print(p);
 }
 
 /* ========================================================================== */
-/* D32 Loading */
+/* Simple Heap Allocator (no static variables - SREL doesn't zero BSS)        */
 /* ========================================================================== */
 
-/*
- * Load a D32 file into memory.
+typedef struct {
+    uint32_t ptr;
+    uint32_t end;
+} heap_state_t;
+
+static void heap_init(heap_state_t *heap, uint32_t base, uint32_t size) {
+    heap->ptr = base;
+    heap->end = base + size;
+}
+
+static void *heap_alloc(heap_state_t *heap, uint32_t size) {
+    /* Align to 16 bytes */
+    size = (size + 15) & ~15;
+
+    if (heap->ptr + size > heap->end) {
+        return (void *)0;
+    }
+
+    void *p = (void *)heap->ptr;
+    heap->ptr += size;
+    return p;
+}
+
+/* ========================================================================== */
+/* D32 Loader                                                                  */
+/* ========================================================================== */
+
+/* Load and relocate a D32 file
  *
- * The file is already loaded into DOS memory by the real mode stub.
- * We just need to:
- * 1. Validate the header
- * 2. Allocate memory for code, data, and BSS
- * 3. Copy sections to allocated memory
+ * heap: heap state for allocation
+ * file_base: pointer to D32 file in memory
+ * code_base_out: receives the code section base address
  *
- * Returns 0 on success, non-zero on error.
+ * Returns: entry point address, or 0 on error
  */
-int d32_load(uint32_t file_base) {
+static uint32_t load_d32(heap_state_t *heap,
+                         uint32_t file_base,
+                         uint32_t *code_base_out,
+                         uint32_t *data_base_out,
+                         uint32_t *bss_base_out) {
     d32_header_t *hdr = (d32_header_t *)file_base;
-
-    dos_print("D32 Loader: Loading from ");
-    print_hex(file_base);
-    dos_print("\r\n");
 
     /* Validate magic */
     if (hdr->magic != D32_MAGIC) {
-        dos_print("D32 Loader: Invalid magic number\r\n");
-        return 1;
+        serial_puts("LOADER: Bad magic\r\n");
+        return 0;
     }
 
     /* Validate version */
     if (hdr->version != D32_VERSION) {
-        dos_print("D32 Loader: Unsupported version\r\n");
-        return 1;
+        serial_puts("LOADER: Bad version\r\n");
+        return 0;
     }
 
-    dos_print("D32 Loader: Header validated\r\n");
-    dos_print("  Code size: ");
-    print_dec(hdr->code_size);
-    dos_print(" bytes\r\n");
-    dos_print("  Data size: ");
-    print_dec(hdr->data_size);
-    dos_print(" bytes\r\n");
-    dos_print("  BSS size:  ");
-    print_dec(hdr->bss_size);
-    dos_print(" bytes\r\n");
+    serial_puts("LOADER: D32 valid, code=");
+    serial_hex(hdr->code_size);
+    serial_puts(" data=");
+    serial_hex(hdr->data_size);
+    serial_puts(" bss=");
+    serial_hex(hdr->bss_size);
+    serial_puts("\r\n");
 
-    /* Save file base */
-    d32_state.file_base = file_base;
-
-    /* Calculate total memory needed */
-    uint32_t total_size = hdr->code_size + hdr->data_size + hdr->bss_size;
-
-    /* Align each section to 16 bytes */
+    /* Calculate sizes (aligned to 16 bytes) */
     uint32_t code_alloc = (hdr->code_size + 15) & ~15;
     uint32_t data_alloc = (hdr->data_size + 15) & ~15;
     uint32_t bss_alloc = (hdr->bss_size + 15) & ~15;
-
-    total_size = code_alloc + data_alloc + bss_alloc;
+    uint32_t total = code_alloc + data_alloc + bss_alloc;
 
     /* Allocate memory */
-    void *mem = pm_alloc(total_size);
+    void *mem = heap_alloc(heap, total);
     if (!mem) {
-        dos_print("D32 Loader: Failed to allocate memory\r\n");
-        return 1;
+        serial_puts("LOADER: Alloc failed\r\n");
+        return 0;
     }
 
-    dos_print("D32 Loader: Allocated ");
-    print_dec(total_size);
-    dos_print(" bytes at ");
-    print_hex((uint32_t)mem);
-    dos_print("\r\n");
+    uint32_t code_base = (uint32_t)mem;
+    uint32_t data_base = code_base + code_alloc;
+    uint32_t bss_base = data_base + data_alloc;
 
-    /* Set up section bases */
-    d32_state.code_base = (uint32_t)mem;
-    d32_state.data_base = d32_state.code_base + code_alloc;
-    d32_state.bss_base = d32_state.data_base + data_alloc;
+    serial_puts("LOADER: Code at ");
+    serial_hex(code_base);
+    serial_puts("\r\n");
 
     /* Copy code section */
     if (hdr->code_size > 0) {
-        memcpy((void *)d32_state.code_base,
-               (void *)(file_base + hdr->code_offset),
-               hdr->code_size);
+        memcpy_inline((void *)code_base,
+                      (void *)(file_base + hdr->code_offset),
+                      hdr->code_size);
     }
 
     /* Copy data section */
     if (hdr->data_size > 0) {
-        memcpy((void *)d32_state.data_base,
-               (void *)(file_base + hdr->data_offset),
-               hdr->data_size);
+        memcpy_inline((void *)data_base,
+                      (void *)(file_base + hdr->data_offset),
+                      hdr->data_size);
     }
 
     /* Zero BSS */
     if (hdr->bss_size > 0) {
-        memset((void *)d32_state.bss_base, 0, hdr->bss_size);
+        memset_inline((void *)bss_base, 0, hdr->bss_size);
     }
 
-    /* Save entry point */
-    d32_state.entry_point = d32_state.code_base + hdr->entry_point;
+    /* Apply relocations */
+    d32_reloc_t *relocs = (d32_reloc_t *)(file_base + hdr->reloc_offset);
 
-    d32_state.loaded = 1;
-
-    dos_print("D32 Loader: Sections loaded\r\n");
-    dos_print("  Code at ");
-    print_hex(d32_state.code_base);
-    dos_print("\r\n");
-    dos_print("  Data at ");
-    print_hex(d32_state.data_base);
-    dos_print("\r\n");
-    dos_print("  BSS at  ");
-    print_hex(d32_state.bss_base);
-    dos_print("\r\n");
-    dos_print("  Entry:  ");
-    print_hex(d32_state.entry_point);
-    dos_print("\r\n");
-
-    return 0;
-}
-
-/* ========================================================================== */
-/* Relocation */
-/* ========================================================================== */
-
-/*
- * Apply relocations to the loaded code.
- *
- * For each relocation:
- * - Read the current value at the relocation offset
- * - Add the appropriate base address
- * - Write back the fixed value
- *
- * Returns 0 on success, non-zero on error.
- */
-int d32_relocate(void) {
-    if (!d32_state.loaded) {
-        dos_print("D32 Loader: No file loaded\r\n");
-        return 1;
-    }
-
-    d32_header_t *hdr = (d32_header_t *)d32_state.file_base;
-
-    dos_print("D32 Loader: Applying ");
-    print_dec(hdr->reloc_count);
-    dos_print(" relocations\r\n");
-
-    /* Process each relocation */
-    d32_reloc_t *relocs = (d32_reloc_t *)(d32_state.file_base + hdr->reloc_offset);
+    serial_puts("LOADER: Applying ");
+    serial_hex(hdr->reloc_count);
+    serial_puts(" relocs\r\n");
 
     for (uint16_t i = 0; i < hdr->reloc_count; i++) {
         d32_reloc_t *r = &relocs[i];
 
-        /* Determine base address for this relocation */
-        uint32_t *patch_addr;
-        uint32_t base;
+        /* Only handle ABS32 */
+        if (r->type != D32_R_ABS32) continue;
 
+        /* Calculate patch address */
+        uint32_t *patch;
         if (r->section == D32_SECTION_CODE) {
-            patch_addr = (uint32_t *)(d32_state.code_base + r->offset);
+            patch = (uint32_t *)(code_base + r->offset);
         } else if (r->section == D32_SECTION_DATA) {
-            patch_addr = (uint32_t *)(d32_state.data_base + r->offset);
+            patch = (uint32_t *)(data_base + r->offset);
         } else {
-            dos_print("D32 Loader: Invalid relocation section\r\n");
             continue;
         }
 
-        if (r->type == D32_R_ABS32) {
-            /*
-             * Absolute relocation:
-             * The value at patch_addr is an offset from the start of code.
-             * We need to add the code base to make it an absolute address.
-             *
-             * Note: The original value might reference code or data.
-             * For simplicity, we assume all absolute refs are to code base.
-             * A more complete implementation would track which section
-             * each symbol is in.
-             */
-            uint32_t old_value = *patch_addr;
-            uint32_t new_value = old_value + d32_state.code_base;
-            *patch_addr = new_value;
-
-            /* Debug output for first few relocations */
-            if (i < 3) {
-                dos_print("  Reloc ");
-                print_dec(i);
-                dos_print(": ");
-                print_hex(old_value);
-                dos_print(" -> ");
-                print_hex(new_value);
-                dos_print("\r\n");
-            }
+        /* Determine base to add */
+        uint32_t base;
+        if (r->target == D32_SECTION_CODE) {
+            base = code_base;
+        } else if (r->target == D32_SECTION_DATA) {
+            base = data_base;
+        } else {
+            base = bss_base;
         }
-        /* D32_R_REL32: PC-relative relocations don't need fixup */
+
+        /* Apply relocation */
+        *patch += base;
     }
 
-    dos_print("D32 Loader: Relocations complete\r\n");
-    return 0;
+    /* Return outputs */
+    *code_base_out = code_base;
+    *data_base_out = data_base;
+    *bss_base_out = bss_base;
+
+    /* Calculate entry point */
+    uint32_t entry = code_base + hdr->entry_point;
+
+    serial_puts("LOADER: Entry at ");
+    serial_hex(entry);
+    serial_puts("\r\n");
+
+    return entry;
 }
 
 /* ========================================================================== */
-/* Entry Point Access */
+/* Entry Point                                                                 */
 /* ========================================================================== */
 
 /*
- * Get the entry point address.
- * Returns 0 if no file is loaded.
+ * _start - Loader entry point
+ *
+ * Called by d32lib.asm after loading LOADER.SRL and RUNTIME.D32
+ *
+ * Parameters:
+ *   heap_base  - Start of available heap memory
+ *   heap_size  - Size of heap in bytes
+ *   file_base  - Linear address of RUNTIME.D32 file data
+ *   file_size  - Size of RUNTIME.D32 file
+ *
+ * Returns:
+ *   0 on success (after runtime exits)
+ *   Non-zero on error
  */
-uint32_t d32_get_entry(void) {
-    if (!d32_state.loaded) {
-        return 0;
+__attribute__((section(".text._start")))
+int _start(uint32_t heap_base, uint32_t heap_size,
+           uint32_t file_base, uint32_t file_size) {
+    (void)file_size;  /* Currently unused */
+
+    /* Immediate test - print single char to verify we're running */
+    serial_putc('!');
+    serial_putc('L');
+    serial_putc('D');
+    serial_putc('R');
+    serial_putc('!');
+    serial_putc('\r');
+    serial_putc('\n');
+    
+    serial_puts("\r\n=== D32 LOADER ===\r\n");
+    serial_puts("Heap: ");
+    serial_hex(heap_base);
+    serial_puts(" size ");
+    serial_hex(heap_size);
+    serial_puts("\r\n");
+
+    /* Initialize heap on stack - reserve first 64KB for runtime's use */
+    heap_state_t heap;
+    uint32_t loader_heap = heap_base;
+    uint32_t loader_heap_size = 0x10000;  /* 64KB for loader */
+    uint32_t runtime_heap = heap_base + loader_heap_size;
+    uint32_t runtime_heap_size = heap_size - loader_heap_size;
+
+    heap_init(&heap, loader_heap, loader_heap_size);
+
+    /* Load RUNTIME.D32 */
+    uint32_t code_base, data_base, bss_base;
+    uint32_t entry = load_d32(&heap, file_base, &code_base, &data_base, &bss_base);
+
+    if (entry == 0) {
+        serial_puts("LOADER: Failed to load runtime\r\n");
+        return 1;
     }
-    return d32_state.entry_point;
+
+    serial_puts("LOADER: Calling runtime...\r\n");
+
+    /* Call runtime's _runtime_main(heap_base, heap_size, cmdline)
+     * Note: runtime gets the remaining heap after loader's allocation
+     * cmdline is NULL since we don't have command line in library mode */
+    typedef int (*runtime_main_fn)(uint32_t, uint32_t, const char *);
+    runtime_main_fn runtime_main = (runtime_main_fn)entry;
+
+    int result = runtime_main(runtime_heap, runtime_heap_size, (const char *)0);
+
+    serial_puts("LOADER: Runtime returned ");
+    serial_hex(result);
+    serial_puts("\r\n");
+
+    /* Return code_base on success (for d32lib.asm to set runtime_base)
+     * Return 0 on failure */
+    if (result != 0) {
+        return 0;  /* Runtime init failed */
+    }
+    
+    serial_puts("LOADER: Returning code_base ");
+    serial_hex(code_base);
+    serial_puts("\r\n");
+    
+    return code_base;
 }
-
-/* ========================================================================== */
-/* Symbol Lookup */
-/* ========================================================================== */
-
-/*
- * Find an exported symbol by name.
- * Returns the symbol's address, or 0 if not found.
- */
-uint32_t d32_find_symbol(const char *name) {
-    if (!d32_state.loaded) {
-        return 0;
-    }
-
-    d32_header_t *hdr = (d32_header_t *)d32_state.file_base;
-
-    /* Walk the export table */
-    uint8_t *ptr = (uint8_t *)(d32_state.file_base + hdr->export_offset);
-
-    for (uint16_t i = 0; i < hdr->export_count; i++) {
-        d32_export_t *exp = (d32_export_t *)ptr;
-        const char *exp_name = (const char *)(ptr + 8);  /* After offset and namelen */
-
-        /* Compare names */
-        const char *a = name;
-        const char *b = exp_name;
-        while (*a && *a == *b) {
-            a++;
-            b++;
-        }
-
-        if (*a == 0 && *b == 0) {
-            /* Found it */
-            return d32_state.code_base + exp->offset;
-        }
-
-        /* Move to next export */
-        ptr += 8 + exp->namelen;
-    }
-
-    return 0;  /* Not found */
-}
-

@@ -748,7 +748,7 @@ def run_init_test(
     headless: bool = True,
 ) -> TestResult:
     """
-    Test the new d32_init (test_init.com with RUNTIME.BIN).
+    Test the new d32_init (test_init.com with LOADER.SRL and RUNTIME.D32).
 
     Returns:
         TestResult with output and status
@@ -780,12 +780,22 @@ def run_init_test(
             duration_ms=0,
         )
 
-    # Check for RUNTIME.BIN
-    runtime_bin = BUILD_DIR / "RUNTIME.BIN"
-    if not runtime_bin.exists():
+    # Check for LOADER.SRL
+    loader_srl = BUILD_DIR / "LOADER.SRL"
+    if not loader_srl.exists():
         return TestResult(
             success=False,
-            output=f"RUNTIME.BIN not found at {runtime_bin}",
+            output=f"LOADER.SRL not found at {loader_srl}",
+            exit_code=None,
+            duration_ms=0,
+        )
+
+    # Check for RUNTIME.D32
+    runtime_d32 = BUILD_DIR / "RUNTIME.D32"
+    if not runtime_d32.exists():
+        return TestResult(
+            success=False,
+            output=f"RUNTIME.D32 not found at {runtime_d32}",
             exit_code=None,
             duration_ms=0,
         )
@@ -806,7 +816,8 @@ def run_init_test(
     shutil.copy(DOSBOX_CONF, output_dir / "dosbox.conf")
     shutil.copy(DOSBOX_DIR / "CWSDPMI.EXE", output_dir / "CWSDPMI.EXE")
     shutil.copy(test_init, output_dir / "TINIT.COM")
-    shutil.copy(runtime_bin, output_dir / "RUNTIME.BIN")
+    shutil.copy(loader_srl, output_dir / "LOADER.SRL")
+    shutil.copy(runtime_d32, output_dir / "RUNTIME.D32")
 
     # Copy vdump if available (check both dosbox/ and build/)
     vdump = DOSBOX_DIR / "VDUMP.COM"
@@ -1100,11 +1111,20 @@ def run_lib_test(
             duration_ms=0,
         )
 
-    runtime_bin = BUILD_DIR / "RUNTIME.BIN"
-    if not runtime_bin.exists():
+    loader_srl = BUILD_DIR / "LOADER.SRL"
+    if not loader_srl.exists():
         return TestResult(
             success=False,
-            output=f"RUNTIME.BIN not found at {runtime_bin}",
+            output=f"LOADER.SRL not found at {loader_srl}",
+            exit_code=None,
+            duration_ms=0,
+        )
+
+    runtime_d32 = BUILD_DIR / "RUNTIME.D32"
+    if not runtime_d32.exists():
+        return TestResult(
+            success=False,
+            output=f"RUNTIME.D32 not found at {runtime_d32}",
             exit_code=None,
             duration_ms=0,
         )
@@ -1139,7 +1159,8 @@ def run_lib_test(
         config_file = output_dir / "dosbox.conf"
     shutil.copy(DOSBOX_DIR / "CWSDPMI.EXE", output_dir / "CWSDPMI.EXE")
     shutil.copy(caller, output_dir / "CALLER.COM")
-    shutil.copy(runtime_bin, output_dir / "RUNTIME.BIN")
+    shutil.copy(loader_srl, output_dir / "LOADER.SRL")
+    shutil.copy(runtime_d32, output_dir / "RUNTIME.D32")
     shutil.copy(mathlib, output_dir / "MATHLIB.D32")
 
     # Copy vdump if available
@@ -1605,12 +1626,12 @@ def main() -> int:
     parser.add_argument(
         "--init-test",
         action="store_true",
-        help="Test new d32 init (test_init.com with RUNTIME.BIN)",
+        help="Test new d32 init (test_init.com with LOADER.SRL + RUNTIME.D32)",
     )
     parser.add_argument(
         "--lib-test",
         action="store_true",
-        help="Test library bridge (caller.com + RUNTIME.BIN + mathlib.d32)",
+        help="Test library bridge (caller.com + LOADER.SRL + RUNTIME.D32 + mathlib.d32)",
     )
     parser.add_argument(
         "--serial-test",

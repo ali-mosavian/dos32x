@@ -92,45 +92,37 @@ Load 32-bit libraries from 16-bit programs and call their exported functions:
     │                    Library Mode Sequence                            │
     ├─────────────────────────────────────────────────────────────────────┤
     │                                                                     │
-    │  caller.com        d32lib          RUNTIME.BIN      mathlib.d32    │
-    │      │                │                 │                │          │
-    │      │  d32_init()    │                 │                │          │
-    │      │───────────────►│                 │                │          │
-    │      │                │  Load & Init    │                │          │
-    │      │                │────────────────►│                │          │
-    │      │                │◄────────────────│                │          │
-    │      │◄───────────────│   Ready         │                │          │
-    │      │                │                 │                │          │
-    │      │  d32_load()    │                 │                │          │
-    │      │───────────────►│                 │                │          │
-    │      │                │ rt_load_library │                │          │
-    │      │                │────────────────►│                │          │
-    │      │                │                 │  Load file     │          │
-    │      │                │                 │───────────────►│          │
-    │      │                │◄────────────────│                │          │
-    │      │◄───────────────│  handle=1       │                │          │
-    │      │                │                 │                │          │
-    │      │  d32_get_func()│                 │                │          │
-    │      │───────────────►│                 │                │          │
-    │      │                │  rt_get_export  │                │          │
-    │      │                │────────────────►│                │          │
-    │      │                │◄────────────────│                │          │
-    │      │                │                 │                │          │
-    │      │                │ Generate Thunk  │                │          │
-    │      │                │ ┌──────────┐    │                │          │
-    │      │                │ │ mov ax,0 │    │                │          │
-    │      │                │ │ jmp stub │    │                │          │
-    │      │                │ └──────────┘    │                │          │
-    │      │◄───────────────│                 │                │          │
-    │      │  callback addr │                 │                │          │
-    │      │  (00D7:0000)   │                 │                │          │
-    │      │                │                 │                │          │
-    │      │  call far [cb] │                 │                │          │
-    │      │───────────────►├────────────────►├───────────────►│          │
-    │      │                │   Thunk         │   32-bit call  │ add()    │
-    │      │◄───────────────┤◄────────────────┤◄───────────────│          │
-    │      │  result in AX  │                 │                │          │
-    │      │                │                 │                │          │
+    │  caller.com     d32lib      LOADER.SRL    RUNTIME.D32  mathlib.d32 │
+    │      │             │             │             │             │      │
+    │      │ d32_init()  │             │             │             │      │
+    │      │────────────►│             │             │             │      │
+    │      │             │ Load SREL   │             │             │      │
+    │      │             │────────────►│             │             │      │
+    │      │             │ Load D32    │             │             │      │
+    │      │             │─────────────┼────────────►│             │      │
+    │      │             │ Call loader │             │             │      │
+    │      │             │────────────►│  Load &     │             │      │
+    │      │             │             │  Relocate   │             │      │
+    │      │             │             │────────────►│             │      │
+    │      │             │             │◄────────────│ Ready       │      │
+    │      │             │◄────────────│ code_base   │             │      │
+    │      │◄────────────│ Ready       │             │             │      │
+    │      │             │             │             │             │      │
+    │      │ d32_load()  │             │             │             │      │
+    │      │────────────►│             │             │             │      │
+    │      │             │ rt_load_library           │             │      │
+    │      │             │─────────────┼────────────►│             │      │
+    │      │             │             │             │ Load file   │      │
+    │      │             │             │             │────────────►│      │
+    │      │             │◄────────────┼─────────────│             │      │
+    │      │◄────────────│ handle=1    │             │             │      │
+    │      │             │             │             │             │      │
+    │      │ call func() │             │             │             │      │
+    │      │────────────►├─────────────┼────────────►├────────────►│      │
+    │      │             │  Thunk      │   32-bit    │   add()     │      │
+    │      │◄────────────┤◄────────────┼─────────────┤◄────────────│      │
+    │      │ result in AX│             │             │             │      │
+    │      │             │             │             │             │      │
     └─────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -183,28 +175,39 @@ func_name: db "add", 0
     │             │                                              │   │
     │  0x000FFFFF └──────────────────────────────────────────────┘   │
     │                                                                │
-    │  0x00400000 ┌──────────────────────────────────────────────┐   │
-    │             │                                              │   │
-    │             │        RUNTIME.BIN (flat binary)             │   │
-    │             │        • Code section (~14KB)                │   │
-    │             │        • Data section (~1.3KB)               │   │
-    │             │        • BSS (zeroed, ~1.8KB)                │   │
-    │             │                                              │   │
-    │  ~0x00404000└──────────────────────────────────────────────┘   │
+    │  Extended Memory (dynamically allocated via DPMI 0x0501)       │
+    │  ════════════════════════════════════════════════════════      │
     │                                                                │
-    │  0x00500000 ┌──────────────────────────────────────────────┐   │
+    │  ext_mem    ┌──────────────────────────────────────────────┐   │
+    │  (dynamic)  │                                              │   │
+    │             │        LOADER.SRL (relocated)                │   │
+    │             │        • Code: ~2.5KB                        │   │
+    │             │        • Minimal loader with SREL relocs     │   │
     │             │                                              │   │
-    │             │        Loaded Libraries                      │   │
-    │             │        • mathlib.d32 code + data             │   │
-    │             │        • other loaded .d32 files             │   │
+    │             ├──────────────────────────────────────────────┤   │
     │             │                                              │   │
-    │             └──────────────────────────────────────────────┘   │
-    │                                                                │
-    │             ┌──────────────────────────────────────────────┐   │
+    │             │        RUNTIME.D32 file (raw)                │   │
+    │             │        • Full D32 file loaded by d32lib      │   │
+    │             │        • Parsed and relocated by loader      │   │
     │             │                                              │   │
-    │             │        Heap (for malloc)                     │   │
-    │             │        • Managed by dlmalloc-style allocator │   │
-    │             │        • ~11MB available                     │   │
+    │             ├──────────────────────────────────────────────┤   │
+    │             │                                              │   │
+    │             │        Heap (for malloc + runtime)           │   │
+    │             │                                              │   │
+    │             │   ┌────────────────────────────────────┐     │   │
+    │             │   │ RUNTIME.D32 (loaded & relocated)   │     │   │
+    │             │   │ • Code section (~14KB)             │     │   │
+    │             │   │ • Data section (~1.3KB)            │     │   │
+    │             │   │ • BSS (zeroed, ~1.8KB)             │     │   │
+    │             │   └────────────────────────────────────┘     │   │
+    │             │                                              │   │
+    │             │   ┌────────────────────────────────────┐     │   │
+    │             │   │ Loaded Libraries                   │     │   │
+    │             │   │ • mathlib.d32 code + data          │     │   │
+    │             │   │ • other loaded .d32 files          │     │   │
+    │             │   └────────────────────────────────────┘     │   │
+    │             │                                              │   │
+    │             │        Free heap space (~14MB)               │   │
     │             │                                              │   │
     │  ~0x01000000└──────────────────────────────────────────────┘   │
     │                                                                │
@@ -283,112 +286,132 @@ func_name: db "add", 0
 
 ## Two-Stage Loader Architecture
 
+The loader uses a two-stage architecture with SREL (Simple RELocation) format:
+
+```
+    ┌─────────────────────────────────────────────────────────────────────┐
+    │                      Loader Architecture                            │
+    ├─────────────────────────────────────────────────────────────────────┤
+    │                                                                     │
+    │   d32lib.asm          LOADER.SRL           RUNTIME.D32             │
+    │   (16-bit PM)         (SREL format)        (D32 format)            │
+    │                       ~2.5KB               ~19KB                    │
+    │                                                                     │
+    │  ┌─────────────┐     ┌─────────────┐     ┌─────────────┐           │
+    │  │ d32_init()  │     │ loader.c    │     │runtime_main │           │
+    │  │             │────►│ _start()    │────►│ _runtime_   │           │
+    │  │ Load SREL   │     │             │     │   main()    │           │
+    │  │ Apply relocs│     │ Load D32    │     │             │           │
+    │  │ Call loader │     │ Apply relocs│     │ Init heap   │           │
+    │  └─────────────┘     │ Call runtime│     │ Init DOS buf│           │
+    │                      └─────────────┘     │ Ready!      │           │
+    │                                          └─────────────┘           │
+    │                                                                     │
+    │  Benefits:                                                          │
+    │  • Only ~2.5KB loader has simple relocations (16-bit offsets)      │
+    │  • Full runtime (~19KB) uses D32 format with full relocations      │
+    │  • Everything loads at dynamic addresses - no fixed addresses      │
+    │  • Lower memory footprint for the fixed-address portion            │
+    │                                                                     │
+    └─────────────────────────────────────────────────────────────────────┘
+```
+
+### SREL Format (Simple RELocation)
+
+The loader uses a minimal relocation format for bootstrapping:
+
+```
+    ┌─────────────────────────────────────────────────────────────────────┐
+    │                      SREL File Format                               │
+    ├─────────────────────────────────────────────────────────────────────┤
+    │                                                                     │
+    │  ┌──────────────────────────────────────────────────────────────┐  │
+    │  │                    HEADER (14 bytes)                         │  │
+    │  ├──────────────────────────────────────────────────────────────┤  │
+    │  │  0x00  Magic: "SREL" (0x4C524553)              4 bytes       │  │
+    │  │  0x04  Version (1)                            2 bytes       │  │
+    │  │  0x06  Entry offset (from code start)         2 bytes       │  │
+    │  │  0x08  Code size                              4 bytes       │  │
+    │  │  0x0C  Relocation count                       2 bytes       │  │
+    │  └──────────────────────────────────────────────────────────────┘  │
+    │                                                                     │
+    │  ┌──────────────────────────────────────────────────────────────┐  │
+    │  │                 RELOCATION TABLE                             │  │
+    │  │  Each entry: 2-byte offset (within code)                     │  │
+    │  │  At runtime: add load_base to 32-bit value at offset         │  │
+    │  └──────────────────────────────────────────────────────────────┘  │
+    │                                                                     │
+    │  ┌──────────────────────────────────────────────────────────────┐  │
+    │  │                      CODE                                    │  │
+    │  │  All sections merged: .text + .rodata + .data                │  │
+    │  └──────────────────────────────────────────────────────────────┘  │
+    │                                                                     │
+    └─────────────────────────────────────────────────────────────────────┘
+```
+
+### Detailed Execution Flow
+
 ```
     ┌─────────────────────────────────────────────────────────────────────┐
     │                      Loader Execution Flow                          │
     ├─────────────────────────────────────────────────────────────────────┤
     │                                                                     │
-    │  STAGE 1: rmstub.asm (d32load.com) - REAL MODE                     │
-    │  ═══════════════════════════════════════════════                   │
+    │  STAGE 1: d32lib.asm - 16-BIT PROTECTED MODE                       │
+    │  ═══════════════════════════════════════════                       │
     │                                                                     │
-    │  ┌─────────────────┐                                               │
-    │  │ COM Entry Point │                                               │
-    │  └────────┬────────┘                                               │
-    │           │                                                         │
+    │  ┌─────────────────┐     ┌─────────────────────────────────┐       │
+    │  │ d32_init()      │────►│ Detect DPMI, enter PM           │       │
+    │  │                 │     │ Allocate flat selectors         │       │
+    │  └────────┬────────┘     │ Allocate extended memory (~16MB)│       │
+    │           │              └─────────────────────────────────┘       │
     │           ▼                                                         │
     │  ┌─────────────────┐     ┌─────────────────────────────────┐       │
-    │  │ Parse cmdline   │────►│ Get D32 filename from args      │       │
+    │  │ Load LOADER.SRL │────►│ Read file via DOS + DPMI 0x0300 │       │
+    │  │                 │     │ Parse SREL header               │       │
+    │  │                 │     │ Apply simple 16-bit relocations │       │
     │  └────────┬────────┘     └─────────────────────────────────┘       │
     │           │                                                         │
     │           ▼                                                         │
     │  ┌─────────────────┐     ┌─────────────────────────────────┐       │
-    │  │ Shrink memory   │────►│ INT 21h AH=4Ah - free memory    │       │
-    │  │ block           │     │ for DPMI private data           │       │
-    │  └────────┬────────┘     └─────────────────────────────────┘       │
-    │           │                                                         │
-    │           ▼                                                         │
-    │  ┌─────────────────┐     ┌─────────────────────────────────┐       │
-    │  │ Initialize DPMI │────►│ INT 2Fh AX=1687h - get entry    │       │
-    │  │                 │     │ Allocate private data area      │       │
+    │  │Load RUNTIME.D32 │────►│ Read raw file into memory       │       │
+    │  │ (raw file)      │     │ (Loader will parse and relocate)│       │
     │  └────────┬────────┘     └─────────────────────────────────┘       │
     │           │                                                         │
     │           ▼                                                         │
     │  ┌─────────────────┐                                               │
-    │  │ Call DPMI entry │◄─── Switch to Protected Mode                  │
+    │  │ Call loader     │────► _start(heap_base, heap_size,             │
+    │  │ _start()        │             rt_file_base, rt_file_size)       │
     │  └────────┬────────┘                                               │
     │           │                                                         │
     │  ═════════╪═════════════════════════════════════════════════════   │
-    │           │  NOW IN 16-BIT PROTECTED MODE                          │
+    │           │  NOW IN 32-BIT FLAT MODE                               │
     │  ═════════╪═════════════════════════════════════════════════════   │
-    │           │                                                         │
-    │           ▼                                                         │
+    │                                                                     │
+    │  STAGE 2: loader.c (LOADER.SRL) - 32-BIT FLAT MODE                 │
+    │  ════════════════════════════════════════════════                  │
+    │                                                                     │
     │  ┌─────────────────┐     ┌─────────────────────────────────┐       │
-    │  │ Create flat     │────►│ INT 31h AX=0000h - alloc desc   │       │
-    │  │ selectors       │     │ INT 31h AX=0007h - set base=0   │       │
-    │  │ (CS/DS/SS)      │     │ INT 31h AX=0008h - set limit=4G │       │
-    │  └────────┬────────┘     └─────────────────────────────────┘       │
-    │           │                                                         │
-    │           ▼                                                         │
-    │  ┌─────────────────┐     ┌─────────────────────────────────┐       │
-    │  │ Allocate        │────►│ INT 31h AX=0501h - get ~14MB    │       │
-    │  │ extended memory │     │ for runtime + user + heap       │       │
-    │  └────────┬────────┘     └─────────────────────────────────┘       │
-    │           │                                                         │
-    │           ▼                                                         │
-    │  ┌─────────────────┐     ┌─────────────────────────────────┐       │
-    │  │ Load RUNTIME.BIN│────►│ Read via DOS (INT 21h + DPMI    │       │
-    │  │ from disk       │     │ 0x0300 with transfer buffer)    │       │
+    │  │ load_d32()      │────►│ Parse D32 header                │       │
+    │  │                 │     │ Allocate code/data/bss          │       │
+    │  │                 │     │ Copy sections                   │       │
+    │  │                 │     │ Apply D32 relocations           │       │
     │  └────────┬────────┘     └─────────────────────────────────┘       │
     │           │                                                         │
     │           ▼                                                         │
     │  ┌─────────────────┐                                               │
-    │  │ Jump to runtime │────► _start(heap_base, heap_size)             │
-    │  └─────────────────┘                                               │
-    │                                                                     │
-    ├─────────────────────────────────────────────────────────────────────┤
-    │                                                                     │
-    │  STAGE 2: runtime_main.c (RUNTIME.D32) - 32-BIT PROTECTED MODE     │
-    │  ════════════════════════════════════════════════════════════      │
-    │                                                                     │
-    │  ┌─────────────────┐                                               │
-    │  │ _runtime_main() │                                               │
-    │  │ entry point     │                                               │
+    │  │ Call runtime    │────► _runtime_main(heap, size, cmdline)       │
     │  └────────┬────────┘                                               │
     │           │                                                         │
-    │           ▼                                                         │
+    │  ═════════╪═════════════════════════════════════════════════════   │
+    │                                                                     │
+    │  STAGE 3: runtime_main.c (RUNTIME.D32) - FULL RUNTIME              │
+    │  ═══════════════════════════════════════════════════               │
+    │                                                                     │
     │  ┌─────────────────┐     ┌─────────────────────────────────┐       │
-    │  │ Initialize heap │────►│ Set up malloc free list         │       │
-    │  └────────┬────────┘     └─────────────────────────────────┘       │
-    │           │                                                         │
-    │           ▼                                                         │
-    │  ┌─────────────────┐     ┌─────────────────────────────────┐       │
-    │  │ Parse cmdline   │────►│ Extract user D32 filename       │       │
-    │  └────────┬────────┘     └─────────────────────────────────┘       │
-    │           │                                                         │
-    │           ▼                                                         │
-    │  ┌─────────────────┐     ┌─────────────────────────────────┐       │
-    │  │ Load user D32   │────►│ Read header, code, data         │       │
-    │  └────────┬────────┘     └─────────────────────────────────┘       │
-    │           │                                                         │
-    │           ▼                                                         │
-    │  ┌─────────────────┐     ┌─────────────────────────────────┐       │
-    │  │ Apply relocs    │────►│ Patch code/data with bases      │       │
-    │  └────────┬────────┘     └─────────────────────────────────┘       │
-    │           │                                                         │
-    │           ▼                                                         │
-    │  ┌─────────────────┐     ┌─────────────────────────────────┐       │
-    │  │ Resolve imports │────►│ Lookup in runtime_exports[]     │       │
-    │  └────────┬────────┘     └─────────────────────────────────┘       │
-    │           │                                                         │
-    │           ▼                                                         │
-    │  ┌─────────────────┐                                               │
-    │  │ Call _main()    │────► User program runs                        │
-    │  └────────┬────────┘                                               │
-    │           │                                                         │
-    │           ▼                                                         │
-    │  ┌─────────────────┐                                               │
-    │  │ Return to DOS   │                                               │
-    │  └─────────────────┘                                               │
+    │  │ _runtime_main() │────►│ Initialize malloc heap          │       │
+    │  │                 │     │ Allocate DOS transfer buffer    │       │
+    │  │                 │     │ Ready for library loading!      │       │
+    │  └─────────────────┘     └─────────────────────────────────┘       │
     │                                                                     │
     └─────────────────────────────────────────────────────────────────────┘
 ```
@@ -698,10 +721,11 @@ make clean
 
 ```
 build/
-├── d32load.com       # Real-mode loader stub
+├── d32load.com       # Real-mode loader stub (program mode)
 ├── d32pack           # ELF to D32 converter (host tool)
-├── RUNTIME.D32       # Protected-mode runtime (relocatable)
-├── RUNTIME.BIN       # Flat binary runtime (fixed at 0x400000)
+├── srelpack          # ELF to SREL converter (host tool)
+├── LOADER.SRL        # Minimal loader (SREL format, ~2.5KB)
+├── RUNTIME.D32       # Full runtime (D32 format, ~19KB)
 ├── d32lib.obj        # Linkable library for caller programs
 ├── caller.com        # Example library mode caller
 ├── mathlib.d32       # Example 32-bit library
@@ -806,14 +830,16 @@ d32/
 ├── Makefile               # Build system
 ├── include/
 │   ├── d32.h              # D32 format structures
+│   ├── srel.h             # SREL format structures
 │   ├── d32defs.inc        # NASM constants
 │   └── debug.h            # Debug macros for C code
 ├── rt/
-│   ├── rmstub.asm         # Real-mode stub (Stage 1 loader)
-│   ├── d32lib.asm         # Library mode bridge
-│   ├── runtime_main.c     # Runtime entry point (Stage 2)
-│   ├── runtime.ld         # Linker script for runtime
-│   ├── runtime_flat.ld    # Linker script for flat binary
+│   ├── rmstub.asm         # Real-mode stub (program mode loader)
+│   ├── d32lib.asm         # Library mode bridge (loads SREL + D32)
+│   ├── loader.c           # Minimal loader (compiled to SREL)
+│   ├── loader.ld          # Linker script for SREL loader
+│   ├── runtime_main.c     # Runtime entry point
+│   ├── runtime.ld         # Linker script for D32 runtime
 │   ├── dossys.c           # DOS syscall wrappers
 │   ├── dossys_asm.asm     # Low-level DOS/video assembly
 │   ├── debug16.asm        # 16-bit debug routines
@@ -824,7 +850,8 @@ d32/
 │   ├── string.c           # memset, memcpy, strlen, etc.
 │   └── malloc.c           # Memory allocator
 ├── tools/
-│   └── d32pack.c          # ELF to D32 converter
+│   ├── d32pack.c          # ELF to D32 converter
+│   └── srelpack.c         # ELF to SREL converter
 ├── examples/
 │   ├── hello.c            # Hello world example
 │   ├── simple.c           # Minimal test
