@@ -1,17 +1,17 @@
-# D32 - DOS Protected Mode 32-bit Code Loader
+# DOS32X - Modern GCC for DOS
 #
 # This Makefile builds:
-# 1. d32pack - Host tool to convert ELF .o files to D32 format
+# 1. dos32xpack - Host tool to convert ELF .o files to D32X format
 # 2. srelpack - Host tool to convert ELF .o files to SREL format
-# 3. d32load.com - DOS executable that loads and runs D32 files
-# 4. LOADER.SRL - Minimal loader (SREL format) that loads RUNTIME.D32
-# 5. RUNTIME.D32 - C runtime loaded into extended memory
-# 6. Example D32 programs
+# 3. dos32x.com - DOS executable that loads and runs D32X files
+# 4. LOADER.SRL - Minimal loader (SREL format) that loads RUNTIME.D32X
+# 5. RUNTIME.D32X - C runtime loaded into extended memory
+# 6. Example D32X programs
 #
 # Requirements:
 # - NASM (for assembly)
-# - GCC (host compiler for d32pack)
-# - i386-elf-gcc or similar cross compiler (for D32 programs)
+# - GCC (host compiler for dos32xpack)
+# - i386-elf-gcc or similar cross compiler (for D32X programs)
 
 # ============================================================================
 # Configuration
@@ -73,22 +73,22 @@ $(BUILD_DIR):
 # Host Tools
 # ============================================================================
 
-tools: $(BUILD_DIR)/d32pack $(BUILD_DIR)/srelpack
+tools: $(BUILD_DIR)/dos32xpack $(BUILD_DIR)/srelpack
 
-$(BUILD_DIR)/d32pack: $(TOOLS_DIR)/d32pack.c $(INCLUDE_DIR)/d32.h | $(BUILD_DIR)
+$(BUILD_DIR)/dos32xpack: $(TOOLS_DIR)/dos32xpack.c $(INCLUDE_DIR)/d32.h | $(BUILD_DIR)
 	$(HOST_CC) $(HOST_CFLAGS) -o $@ $<
 
 $(BUILD_DIR)/srelpack: $(TOOLS_DIR)/srelpack.c $(INCLUDE_DIR)/srel.h | $(BUILD_DIR)
 	$(HOST_CC) $(HOST_CFLAGS) -I$(TOOLS_DIR) -o $@ $<
 
 # ============================================================================
-# Runtime - d32load.com, LOADER.SRL, and RUNTIME.D32
+# Runtime - dos32x.com, LOADER.SRL, and RUNTIME.D32X
 # ============================================================================
 
-runtime: $(BUILD_DIR)/d32load.com $(BUILD_DIR)/LOADER.SRL $(BUILD_DIR)/RUNTIME.D32 $(BUILD_DIR)/d32lib.obj
+runtime: $(BUILD_DIR)/dos32x.com $(BUILD_DIR)/LOADER.SRL $(BUILD_DIR)/RUNTIME.D32X $(BUILD_DIR)/dos32xlib.obj
 
 # Real mode stub (COM file)
-$(BUILD_DIR)/d32load.com: $(RT_DIR)/rmstub.asm $(INCLUDE_DIR)/d32defs.inc | $(BUILD_DIR)
+$(BUILD_DIR)/dos32x.com: $(RT_DIR)/rmstub.asm $(INCLUDE_DIR)/d32defs.inc | $(BUILD_DIR)
 	$(NASM) $(NASMFLAGS_BIN) -I$(INCLUDE_DIR)/ -o $@ $<
 
 # Runtime C components
@@ -132,9 +132,9 @@ RUNTIME_OBJS = $(BUILD_DIR)/runtime_main.o \
 $(BUILD_DIR)/runtime_linked.o: $(RUNTIME_OBJS) $(RT_DIR)/runtime.ld
 	$(CROSS_LD) $(CROSS_LDFLAGS) -T $(RT_DIR)/runtime.ld --emit-relocs -o $@ $(RUNTIME_OBJS)
 
-# Convert to D32 format
-$(BUILD_DIR)/RUNTIME.D32: $(BUILD_DIR)/runtime_linked.o $(BUILD_DIR)/d32pack
-	$(BUILD_DIR)/d32pack $< -o $@ -e _runtime_main
+# Convert to D32X format
+$(BUILD_DIR)/RUNTIME.D32X: $(BUILD_DIR)/runtime_linked.o $(BUILD_DIR)/dos32xpack
+	$(BUILD_DIR)/dos32xpack $< -o $@ -e _runtime_main
 
 # ============================================================================
 # LOADER.SRL - Minimal relocatable loader (SREL format)
@@ -144,7 +144,7 @@ $(BUILD_DIR)/RUNTIME.D32: $(BUILD_DIR)/runtime_linked.o $(BUILD_DIR)/d32pack
 $(BUILD_DIR)/loader.o: $(RT_DIR)/loader.c $(INCLUDE_DIR)/d32.h | $(BUILD_DIR)
 	$(CROSS_CC) $(CROSS_CFLAGS) -c -o $@ $<
 
-# Link loader at address 0 (will be relocated by d32lib.asm)
+# Link loader at address 0 (will be relocated by dos32xlib.asm)
 $(BUILD_DIR)/loader.elf: $(BUILD_DIR)/loader.o $(RT_DIR)/loader.ld
 	$(CROSS_LD) $(CROSS_LDFLAGS) -T $(RT_DIR)/loader.ld --emit-relocs -o $@ $<
 
@@ -156,29 +156,29 @@ $(BUILD_DIR)/LOADER.SRL: $(BUILD_DIR)/loader.elf $(BUILD_DIR)/srelpack
 # Examples
 # ============================================================================
 
-examples: $(BUILD_DIR)/simple.d32 $(BUILD_DIR)/hello.d32 $(BUILD_DIR)/mathlib.d32 $(BUILD_DIR)/caller.com $(BUILD_DIR)/testint.com $(BUILD_DIR)/loadtest.com $(BUILD_DIR)/test_init.com
+examples: $(BUILD_DIR)/simple.d32x $(BUILD_DIR)/hello.d32x $(BUILD_DIR)/mathlib.d32x $(BUILD_DIR)/caller.com $(BUILD_DIR)/testint.com $(BUILD_DIR)/loadtest.com $(BUILD_DIR)/test_init.com
 
 # Compile simple example (no libc dependencies)
 $(BUILD_DIR)/simple.o: $(EXAMPLES_DIR)/simple.c | $(BUILD_DIR)
 	$(CROSS_CC) $(CROSS_CFLAGS) -c -o $@ $<
 
-# Convert to D32 format (simple example - no linking needed)
-$(BUILD_DIR)/simple.d32: $(BUILD_DIR)/simple.o $(BUILD_DIR)/d32pack
-	$(BUILD_DIR)/d32pack $< -o $@ -e _main
+# Convert to D32X format (simple example - no linking needed)
+$(BUILD_DIR)/simple.d32x: $(BUILD_DIR)/simple.o $(BUILD_DIR)/dos32xpack
+	$(BUILD_DIR)/dos32xpack $< -o $@ -e _main
 
 # Compile hello example (needs runtime imports)
 $(BUILD_DIR)/hello.o: $(EXAMPLES_DIR)/hello.c | $(BUILD_DIR)
 	$(CROSS_CC) $(CROSS_CFLAGS) -c -o $@ $<
 
-# Convert hello to D32 format (with imports)
-$(BUILD_DIR)/hello.d32: $(BUILD_DIR)/hello.o $(BUILD_DIR)/d32pack
-	$(BUILD_DIR)/d32pack $< -o $@ -e _main
+# Convert hello to D32X format (with imports)
+$(BUILD_DIR)/hello.d32x: $(BUILD_DIR)/hello.o $(BUILD_DIR)/dos32xpack
+	$(BUILD_DIR)/dos32xpack $< -o $@ -e _main
 
 # ============================================================================
-# D32 Library (linkable 16-bit library for RM programs)
+# DOS32X Library (linkable 16-bit library for RM programs)
 # ============================================================================
 
-$(BUILD_DIR)/d32lib.obj: $(RT_DIR)/d32lib.asm $(RT_DIR)/debug16.asm $(INCLUDE_DIR)/d32lib.inc | $(BUILD_DIR)
+$(BUILD_DIR)/dos32xlib.obj: $(RT_DIR)/dos32xlib.asm $(RT_DIR)/debug16.asm $(INCLUDE_DIR)/dos32xlib.inc | $(BUILD_DIR)
 	$(NASM) -f obj -I$(RT_DIR)/ -I$(INCLUDE_DIR)/ -o $@ $<
 
 # ============================================================================
@@ -189,13 +189,13 @@ $(BUILD_DIR)/d32lib.obj: $(RT_DIR)/d32lib.asm $(RT_DIR)/debug16.asm $(INCLUDE_DI
 $(BUILD_DIR)/mathlib.o: $(EXAMPLES_DIR)/mathlib.c | $(BUILD_DIR)
 	$(CROSS_CC) $(CROSS_CFLAGS) -c -o $@ $<
 
-# Convert to D32 library format (no entry point)
-$(BUILD_DIR)/mathlib.d32: $(BUILD_DIR)/mathlib.o $(BUILD_DIR)/d32pack
-	$(BUILD_DIR)/d32pack $< -o $@ -l
+# Convert to D32X library format (no entry point)
+$(BUILD_DIR)/mathlib.d32x: $(BUILD_DIR)/mathlib.o $(BUILD_DIR)/dos32xpack
+	$(BUILD_DIR)/dos32xpack $< -o $@ -l
 
-# Real mode caller that uses the D32 library bridge
-# Includes d32lib.asm directly for standalone COM file
-$(BUILD_DIR)/caller.com: $(EXAMPLES_DIR)/caller.asm $(RT_DIR)/d32lib.asm | $(BUILD_DIR)
+# Real mode caller that uses the DOS32X library bridge
+# Includes dos32xlib.asm directly for standalone COM file
+$(BUILD_DIR)/caller.com: $(EXAMPLES_DIR)/caller.asm $(RT_DIR)/dos32xlib.asm | $(BUILD_DIR)
 	$(NASM) -f bin -I$(RT_DIR)/ -I$(INCLUDE_DIR)/ -o $@ $<
 
 # INT D3h ping test
@@ -206,7 +206,7 @@ $(BUILD_DIR)/testint.com: $(EXAMPLES_DIR)/testint.asm | $(BUILD_DIR)
 $(BUILD_DIR)/loadtest.com: $(EXAMPLES_DIR)/loadtest.asm | $(BUILD_DIR)
 	$(NASM) -f bin -o $@ $<
 
-# D32 library initialization test
+# DOS32X library initialization test
 $(BUILD_DIR)/test_init.com: $(EXAMPLES_DIR)/test_init.asm | $(BUILD_DIR)
 	$(NASM) -f bin -o $@ $<
 
@@ -227,26 +227,26 @@ clean:
 
 .PHONY: help
 help:
-	@echo "D32 Build System"
+	@echo "DOS32X Build System"
 	@echo ""
 	@echo "Targets:"
 	@echo "  all          - Build everything"
-	@echo "  tools        - Build d32pack tool"
-	@echo "  runtime      - Build d32load.com and RUNTIME.D32"
-	@echo "  examples     - Build example D32 programs"
+	@echo "  tools        - Build dos32xpack tool"
+	@echo "  runtime      - Build dos32x.com and RUNTIME.D32X"
+	@echo "  examples     - Build example D32X programs"
 	@echo "  clean        - Remove build files"
 	@echo ""
 	@echo "Testing:"
-	@echo "  test         - Run hello.d32 in DOSBox"
-	@echo "  test-tsr     - Test TSR installation (d32load without args)"
-	@echo "  test-bridge  - Test D32 bridge with caller.com"
+	@echo "  test         - Run hello.d32x in DOSBox"
+	@echo "  test-tsr     - Test TSR installation (dos32x without args)"
+	@echo "  test-bridge  - Test DOS32X bridge with caller.com"
 	@echo "  *-visible    - Add -visible suffix to run with DOSBox window"
 	@echo ""
 	@echo "Files produced:"
-	@echo "  build/d32load.com  - DOS loader (uses conventional memory)"
-	@echo "  build/RUNTIME.D32  - C runtime (loaded into extended memory)"
-	@echo "  build/hello.d32    - Example program"
-	@echo "  build/mathlib.d32  - Example library (no entry point)"
+	@echo "  build/dos32x.com   - DOS loader (uses conventional memory)"
+	@echo "  build/RUNTIME.D32X - C runtime (loaded into extended memory)"
+	@echo "  build/hello.d32x   - Example program"
+	@echo "  build/mathlib.d32x - Example library (no entry point)"
 	@echo "  build/caller.com   - Bridge demo (calls mathlib functions)"
 
 # Video buffer dump tool for debugging
@@ -272,20 +272,20 @@ test-tsr-visible: all $(BUILD_DIR)/vdump.com
 	python3 dosbox/test.py --tsr --visible
 
 # New architecture init test
-test-init: $(BUILD_DIR)/test_init.com $(BUILD_DIR)/LOADER.SRL $(BUILD_DIR)/RUNTIME.D32 $(BUILD_DIR)/vdump.com
+test-init: $(BUILD_DIR)/test_init.com $(BUILD_DIR)/LOADER.SRL $(BUILD_DIR)/RUNTIME.D32X $(BUILD_DIR)/vdump.com
 	python3 dosbox/test.py --init-test
 
-test-init-visible: $(BUILD_DIR)/test_init.com $(BUILD_DIR)/LOADER.SRL $(BUILD_DIR)/RUNTIME.D32 $(BUILD_DIR)/vdump.com
+test-init-visible: $(BUILD_DIR)/test_init.com $(BUILD_DIR)/LOADER.SRL $(BUILD_DIR)/RUNTIME.D32X $(BUILD_DIR)/vdump.com
 	python3 dosbox/test.py --init-test --visible
 
-# Bridge testing (TSR + caller.com + mathlib.d32)
+# Bridge testing (TSR + caller.com + mathlib.d32x)
 test-bridge: all $(BUILD_DIR)/vdump.com
 	python3 dosbox/test.py --bridge
 
 test-bridge-visible: all $(BUILD_DIR)/vdump.com
 	python3 dosbox/test.py --bridge --visible
 
-# Library mode testing (caller.com + mathlib.d32)
+# Library mode testing (caller.com + mathlib.d32x)
 test-lib: all $(BUILD_DIR)/vdump.com
 	python3 dosbox/test.py --lib-test
 

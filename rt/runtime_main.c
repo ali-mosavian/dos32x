@@ -1,12 +1,12 @@
 /*
- * D32 Runtime - Flat Binary Version
+ * DOS32X Runtime - Flat Binary Version
  *
  * This is loaded at a fixed address (0x400000) by the bootstrap.
  * No relocations are needed because all addresses are absolute.
  *
  * The runtime provides:
  * - rt_init: Initialize heap and runtime state
- * - rt_load_library: Load D32 libraries (with relocation support)
+ * - rt_load_library: Load D32X libraries (with relocation support)
  * - rt_get_export: Get address of exported function
  * - rt_alloc_callback: Allocate DPMI callback for function
  */
@@ -74,7 +74,7 @@ int _start(uint32_t heap_base, uint32_t heap_size) {
     /* Clear library table */
     memset(libraries, 0, sizeof(libraries));
     
-    dos_puts("D32 Runtime v2.0 (Flat Binary)\r\n");
+    dos_puts("DOS32X Runtime v2.0 (Flat Binary)\r\n");
     dos_puts("Base: 0x400000\r\n");
     dos_puts("Heap: ");
     print_hex(heap_base);
@@ -117,11 +117,11 @@ extern int printf(const char *fmt, ...);
 extern int puts(const char *s);
 
 /* ========================================================================== */
-/* D32 Loader State (for program mode)                                        */
+/* DOS32X Loader State (for program mode)                                     */
 /* ========================================================================== */
 
 static struct {
-    uint32_t file_base;         /* Address of loaded D32 file */
+    uint32_t file_base;         /* Address of loaded D32X file */
     uint32_t code_base;         /* Runtime address of code */
     uint32_t data_base;         /* Runtime address of data */
     uint32_t bss_base;          /* Runtime address of BSS */
@@ -181,7 +181,7 @@ static const char *parse_cmdline(const char *cmdline) {
 }
 
 /* ========================================================================== */
-/* D32 Loading */
+/* D32X Loading */
 /* ========================================================================== */
 
 static int d32_load_file(const char *filename, void *heap) {
@@ -222,12 +222,12 @@ static int d32_load_file(const char *filename, void *heap) {
     /* Validate header */
     d32_header_t *hdr = (d32_header_t *)d32.file_base;
     if (hdr->magic != D32_MAGIC) {
-        dos_puts("Error: Invalid D32 magic\r\n");
+        dos_puts("Error: Invalid D32X magic\r\n");
         return -1;
     }
     
     if (hdr->version != D32_VERSION) {
-        dos_puts("Error: Unsupported D32 version\r\n");
+        dos_puts("Error: Unsupported D32X version\r\n");
         return -1;
     }
     
@@ -314,7 +314,7 @@ static runtime_export_t runtime_exports[] = {
 /* Look up a runtime export by name */
 static uint32_t find_runtime_export(const char *name) {
     /* The function pointers in runtime_exports have been relocated by
-     * rmstub.asm when it loaded RUNTIME.D32, so they contain the correct
+     * rmstub.asm when it loaded RUNTIME.D32X, so they contain the correct
      * absolute addresses in memory. */
     for (int i = 0; runtime_exports[i].name != 0; i++) {
         if (strcmp(name, runtime_exports[i].name) == 0) {
@@ -443,9 +443,9 @@ static int d32_resolve_imports(void) {
  * ========================================================================== */
 
 /*
- * d32_load_library - Load a D32 library (without calling _main)
- * 
- * @param filename  Path to D32 file
+ * d32_load_library - Load a D32X library (without calling _main)
+ *
+ * @param filename  Path to D32X file
  * @return          Handle (1-based) on success, 0 on error
  */
 uint32_t d32_load_library(const char *filename) {
@@ -506,7 +506,7 @@ uint32_t d32_load_library(const char *filename) {
     d32_header_t *hdr = (d32_header_t *)lib->file_base;
     if (hdr->magic != D32_MAGIC || hdr->version != D32_VERSION) {
         free(file_buf);
-        dos_puts("Error: Invalid D32 file\r\n");
+        dos_puts("Error: Invalid D32X file\r\n");
         return 0;
     }
     
@@ -617,7 +617,7 @@ uint32_t d32_load_library(const char *filename) {
 }
 
 /*
- * d32_unload_library - Unload a D32 library
+ * d32_unload_library - Unload a D32X library
  *
  * @param handle  Library handle (1-based)
  * @return        0 on success, -1 on error
@@ -687,7 +687,7 @@ void d32_init_tsr(uint32_t heap_base, uint32_t heap_size) {
     /* Mark TSR mode active */
     tsr_mode_active = 1;
     
-    dos_puts("D32 Runtime v1.0 (TSR mode)\r\n");
+    dos_puts("DOS32X Runtime v1.0 (TSR mode)\r\n");
     dos_puts("Heap: ");
     print_hex(heap_base);
     dos_puts(" (");
@@ -699,7 +699,7 @@ void d32_init_tsr(uint32_t heap_base, uint32_t heap_size) {
 /* ========================================================================== */
 /* Runtime Entry Point
  * 
- * Called by rmstub.asm after loading RUNTIME.D32:
+ * Called by rmstub.asm after loading RUNTIME.D32X:
  *   _runtime_main(heap_base, heap_size, cmdline)
  * ========================================================================== */
 
@@ -750,14 +750,14 @@ int _runtime_main(uint32_t heap_base, uint32_t heap_size, const char *cmdline) {
         return 0;
     }
     
-    dos_puts("D32 Runtime v1.0\r\n");
+    dos_puts("DOS32X Runtime v1.0\r\n");
     dos_puts("Heap: ");
     print_hex(heap_base);
     dos_puts(" (");
     print_dec(heap_size / 1024);
     dos_puts(" KB)\r\n");
     
-    /* Parse command line for D32 filename */
+    /* Parse command line for D32X filename */
     const char *filename = parse_cmdline(cmdline);
     if (!filename) {
         dos_puts("Usage: d32load <file.d32>\r\n");
@@ -765,7 +765,7 @@ int _runtime_main(uint32_t heap_base, uint32_t heap_size, const char *cmdline) {
         return 1;
     }
     
-    /* Allocate buffer for D32 file (use first part of heap) */
+    /* Allocate buffer for D32X file (use first part of heap) */
     void *file_buffer = malloc(65536);  /* 64KB for file loading */
     if (!file_buffer) {
         dos_puts("Error: Cannot allocate file buffer\r\n");
@@ -773,7 +773,7 @@ int _runtime_main(uint32_t heap_base, uint32_t heap_size, const char *cmdline) {
         return 1;
     }
     
-    /* Load D32 file */
+    /* Load D32X file */
     if (d32_load_file(filename, file_buffer) != 0) {
         dos_exit(1);
         return 1;
@@ -816,7 +816,7 @@ int _runtime_main(uint32_t heap_base, uint32_t heap_size, const char *cmdline) {
  * ========================================================================== */
 
 /*
- * rt_load_library - Load a D32 library
+ * rt_load_library - Load a D32X library
  * Wrapper for d32_load_library
  */
 uint32_t rt_load_library(const char *filename) {

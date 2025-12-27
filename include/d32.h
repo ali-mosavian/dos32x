@@ -1,5 +1,5 @@
 /*
- * D32 Binary Format Header
+ * DOS32X Binary Format Header
  * 
  * A simple relocatable 32-bit binary format for DOS protected mode.
  */
@@ -9,8 +9,8 @@
 
 #include <stdint.h>
 
-/* Magic number: "D32!" */
-#define D32_MAGIC       0x21323344  /* "D32!" in little-endian */
+/* Magic number: "D32X" */
+#define D32_MAGIC       0x58323344  /* "D32X" in little-endian */
 #define D32_VERSION     1
 
 /* Relocation types */
@@ -22,10 +22,10 @@
 #define D32_SYM_IMPORT  0x02    /* Symbol is imported (unresolved) */
 
 /*
- * D32 File Header (32 bytes)
+ * D32X File Header (32 bytes)
  * 
  * +--------+--------+--------+--------+  0x00
- * |         magic ("D32!")            |
+ * |         magic ("D32X")            |
  * +--------+--------+--------+--------+  0x04
  * | version|  flags |    reserved     |
  * +--------+--------+--------+--------+  0x08

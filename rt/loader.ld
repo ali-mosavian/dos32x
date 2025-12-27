@@ -2,7 +2,7 @@
  * Linker script for LOADER.SRL
  *
  * Links at address 0 - the loader is position-independent
- * and gets relocated at runtime by d32lib.asm.
+ * and gets relocated at runtime by dos32xlib.asm.
  *
  * All sections are merged into one contiguous block.
  * _start must be at offset 0.
@@ -40,7 +40,7 @@ SECTIONS
 
     /* BSS - zero initialized
      * Note: For SREL, BSS is included in the file and must be
-     * zeroed by the SREL loader (d32lib.asm) */
+     * zeroed by the SREL loader (dos32xlib.asm) */
     .bss : {
         __bss_start = .;
         *(.bss)

@@ -1,15 +1,15 @@
-; D32 Library - Two-Stage Bootstrap with SREL Loader
+; DOS32X Library - Two-Stage Bootstrap with SREL Loader
 ;
 ; This library uses a two-stage architecture:
 ; 1. LOADER.SRL - Minimal relocatable loader (SREL format)
-; 2. RUNTIME.D32 - Full runtime with library management
+; 2. RUNTIME.D32X - Full runtime with library management
 ;
 ; Key features:
 ; - No fixed address - both loader and runtime are relocatable
 ; - Loader is tiny (~4KB) and uses simple SREL relocations
 ; - All complexity is in the C runtime
 ;
-; Build: nasm -f obj -o d32lib.obj rt/d32lib.asm
+; Build: nasm -f obj -o dos32xlib.obj rt/dos32xlib.asm
 ;
 ; Usage:
 ;   extern d32_init, d32_load, d32_get_func, d32_exit
@@ -55,7 +55,7 @@ SREL_HDR_SIZE   equ 12          ; sizeof(srel_header_t)
 ; The loader is called with: _start(heap_base, heap_size, rt_file_base, rt_file_size)
 LOADER_START    equ 0x0000      ; _start is first in SREL file
 
-; These offsets are the actual positions of runtime functions in RUNTIME.D32
+; These offsets are the actual positions of runtime functions in RUNTIME.D32X
 ; IMPORTANT: Run `nm build/runtime_linked.o | grep rt_` to get current offsets
 ; after any changes to runtime_main.c
 RT_LOAD_LIBRARY     equ 0x06EC      ; rt_load_library
@@ -64,9 +64,9 @@ RT_GET_EXPORT       equ 0x0724      ; rt_get_export (returns addr:index in EAX:E
 RT_ALLOC_CB         equ 0x07E0      ; rt_alloc_callback
 
 ; ============================================================================
-; d32_init - Initialize D32 Runtime
+; d32_init - Initialize DOS32X Runtime
 ;
-; Enters PM, loads RUNTIME.BIN at 0x400000, calls _start.
+; Enters PM, loads RUNTIME.D32X into extended memory, calls _start.
 ; Returns: AX = 0 on success, non-zero on error
 ; ============================================================================
 
@@ -203,7 +203,7 @@ d32_init:
     ret
 
 ; ============================================================================
-; d32_load - Load a D32 Library
+; d32_load - Load a D32X Library
 ;
 ; Parameters: DX = filename pointer (null-terminated, in caller's DS)
 ; Returns: AX = handle (1+) or 0 on error
@@ -1267,7 +1267,7 @@ alloc_xfer_buffer:
     ret
 
 ; ============================================================================
-; Internal: Load LOADER.SRL and RUNTIME.D32
+; Internal: Load LOADER.SRL and RUNTIME.D32X
 ; ============================================================================
 
 load_runtime_bin:
@@ -1345,19 +1345,19 @@ load_runtime_bin:
     jnz .fail_srel
     
     ; ========================================
-    ; Step 3: Load RUNTIME.D32
+    ; Step 3: Load RUNTIME.D32X
     ; ========================================
     
     DEBUG_PUTS msg_serial_load_rt
     
-    ; Copy "RUNTIME.D32" to xfer buffer
+    ; Copy "RUNTIME.D32X" to xfer buffer
     push ds
     push es
     mov ax, [cs:xfer_selector]
     mov es, ax
     xor di, di
     mov si, runtime_filename
-    mov cx, 12                      ; "RUNTIME.D32" + null = 12 bytes
+    mov cx, 13                      ; "RUNTIME.D32X" + null = 13 bytes
 .copy_runtime_fname:
     lodsb
     stosb
@@ -1365,7 +1365,7 @@ load_runtime_bin:
     pop es
     pop ds
     
-    ; Open RUNTIME.D32
+    ; Open RUNTIME.D32X
     call open_file_16
     cmp ax, -1
     je .fail_runtime_open
@@ -1388,7 +1388,7 @@ load_runtime_bin:
     DEBUG_HEX16 ax
     DEBUG_CRLF
     
-    ; Calculate where to load RUNTIME.D32 (after loader, aligned to 16 bytes)
+    ; Calculate where to load RUNTIME.D32X (after loader, aligned to 16 bytes)
     ; runtime_file_base = loader_base + loader_size (already aligned by apply_srel_relocs)
     mov eax, [cs:loader_base]
     add eax, [cs:loader_size]
@@ -1400,7 +1400,7 @@ load_runtime_bin:
     DEBUG_HEX32 eax
     DEBUG_CRLF
     
-    ; Read RUNTIME.D32 into extended memory
+    ; Read RUNTIME.D32X into extended memory
     mov bx, [cs:rt_file_handle]
     mov cx, [cs:runtime_file_size]
     mov dx, [cs:runtime_file_size+2]
@@ -1599,7 +1599,7 @@ apply_srel_relocs:
 ; The loader is called with:
 ;   _start(heap_base, heap_size, rt_file_base, rt_file_size)
 ;
-; The loader will then load RUNTIME.D32 and call its _start.
+; The loader will then load RUNTIME.D32X and call its _start.
 ; ============================================================================
 
 init_runtime:
@@ -2863,8 +2863,8 @@ close_file_16:
 section .data
 
 ; Messages (null-terminated for INT 10h)
-msg_init:       db "D32 Init...", 13, 10, 0
-msg_ok:         db "D32 Ready.", 13, 10, 0
+msg_init:       db "DOS32X Init...", 13, 10, 0
+msg_ok:         db "DOS32X Ready.", 13, 10, 0
 msg_no_dpmi:    db "Error: No DPMI", 13, 10, 0
 msg_dbg_alloc:  db "  Alloc priv...", 0
 msg_dbg_pm:     db "OK", 13, 10, "  Enter PM...", 0
@@ -2872,80 +2872,80 @@ msg_dbg_pm_ok:  db "OK", 13, 10, 0
 msg_dbg_sel:    db "  Setup sel...", 0
 
 ; Serial debug messages
-msg_serial_init:        db "[D32] d32_init() called", 13, 10, 0
-msg_serial_dpmi_ok:     db "[D32] DPMI host detected", 13, 10, 0
-msg_serial_pm_enter:    db "[D32] Entering protected mode...", 13, 10, 0
-msg_serial_pm_ok:       db "[D32] Now in PM - ", 0
-msg_serial_load:        db "[D32] d32_load() called", 13, 10, 0
-msg_serial_getfunc:     db "[D32] d32_get_func() called", 13, 10, 0
-msg_serial_stub:        db "[D32] Returning stub function at ", 0
-msg_serial_err:         db "[D32] ERROR: ", 0
-msg_serial_load_result: db "[D32] Library loaded, handle=", 0
-msg_serial_func_result: db "[D32] Callback allocated: ", 0
+msg_serial_init:        db "[DOS32X] d32_init() called", 13, 10, 0
+msg_serial_dpmi_ok:     db "[DOS32X] DPMI host detected", 13, 10, 0
+msg_serial_pm_enter:    db "[DOS32X] Entering protected mode...", 13, 10, 0
+msg_serial_pm_ok:       db "[DOS32X] Now in PM - ", 0
+msg_serial_load:        db "[DOS32X] d32_load() called", 13, 10, 0
+msg_serial_getfunc:     db "[DOS32X] d32_get_func() called", 13, 10, 0
+msg_serial_stub:        db "[DOS32X] Returning stub function at ", 0
+msg_serial_err:         db "[DOS32X] ERROR: ", 0
+msg_serial_load_result: db "[DOS32X] Library loaded, handle=", 0
+msg_serial_func_result: db "[DOS32X] Callback allocated: ", 0
 msg_not_init:           db "not initialized", 13, 10, 0
 msg_call_fail:          db "runtime call failed", 13, 10, 0
 msg_func_not_found:     db "function not found", 13, 10, 0
 msg_cb_alloc_fail:      db "callback alloc failed", 13, 10, 0
-msg_serial_export_found: db "[D32] Export found at ", 0
+msg_serial_export_found: db "[DOS32X] Export found at ", 0
 msg_load_fail:          db "library load failed", 13, 10, 0
 msg_thunk_alloc_fail:   db "thunk alloc failed", 13, 10, 0
-msg_dbg_export_count:   db "[D32] Export count: ", 0
-msg_dbg_thunk_alloc:    db "[D32] Thunks allocated for lib ", 0
-msg_dbg_thunk_write:    db "[D32] Writing thunk for lib ", 0
+msg_dbg_export_count:   db "[DOS32X] Export count: ", 0
+msg_dbg_thunk_alloc:    db "[DOS32X] Thunks allocated for lib ", 0
+msg_dbg_thunk_write:    db "[DOS32X] Writing thunk for lib ", 0
 msg_no_thunk:           db "no thunk memory", 13, 10, 0
 msg_cb_full:            db "callback table full", 13, 10, 0
 
 ; Runtime loading messages
-msg_serial_load_loader: db "[D32] Loading LOADER.SRL...", 13, 10, 0
-msg_serial_load_rt:     db "[D32] Loading RUNTIME.D32...", 13, 10, 0
-msg_serial_opened:      db "[D32] File opened, handle=", 0
-msg_serial_size:        db "[D32] File size=", 0
-msg_serial_read:        db "[D32] Bytes read=", 0
-msg_serial_rt_ok:       db "[D32] Runtime loaded OK", 13, 10, 0
-msg_serial_rt_at:       db "[D32] Runtime at ", 0
-msg_serial_loader_loaded: db "[D32] Loader loaded, applying SREL relocs", 13, 10, 0
-msg_serial_fail_loader: db "[D32] FAIL: Cannot load LOADER.SRL", 13, 10, 0
-msg_serial_fail_srel:   db "[D32] FAIL: SREL relocation failed", 13, 10, 0
-msg_serial_srel_start:  db "[D32] SREL: parsing header...", 13, 10, 0
-msg_serial_srel_hdr:    db "[D32] SREL: code_size=", 0
-msg_serial_srel_code:   db "[D32] SREL: code at ", 0
-msg_serial_srel_relocs: db "[D32] SREL: applying relocs", 13, 10, 0
-msg_serial_srel_done:   db "[D32] SREL: done", 13, 10, 0
-msg_serial_srel_bad_magic: db "[D32] SREL: bad magic", 13, 10, 0
-msg_rt_skip:            db "[D32] Skipping runtime init (TODO)", 13, 10, 0
-msg_serial_fail_open:   db "[D32] FAIL: Cannot open RUNTIME.BIN", 13, 10, 0
-msg_serial_fail_size:   db "[D32] FAIL: Cannot get file size", 13, 10, 0
-msg_serial_fail_read:   db "[D32] FAIL: Cannot read file", 13, 10, 0
-msg_dbg_xfer:           db "[D32] xfer_segment=", 0
-msg_dbg_esdi:           db "[D32] ES:DI=", 0
-msg_dbg_dpmi_ret:       db "[D32] DPMI 0300 returned", 13, 10, 0
-msg_dbg_fail_carry:     db "[D32] FAIL: Carry set", 13, 10, 0
-msg_dbg_fail_flags:     db "[D32] FAIL: Flags carry", 13, 10, 0
-msg_dbg_fname:          db "[D32] Filename in xfer: ", 0
-msg_dbg_dos_err:        db "[D32] DOS error code: ", 0
-msg_dbg_regs:           db "[D32] dpmi_regs: ", 0
+msg_serial_load_loader: db "[DOS32X] Loading LOADER.SRL...", 13, 10, 0
+msg_serial_load_rt:     db "[DOS32X] Loading RUNTIME.D32X...", 13, 10, 0
+msg_serial_opened:      db "[DOS32X] File opened, handle=", 0
+msg_serial_size:        db "[DOS32X] File size=", 0
+msg_serial_read:        db "[DOS32X] Bytes read=", 0
+msg_serial_rt_ok:       db "[DOS32X] Runtime loaded OK", 13, 10, 0
+msg_serial_rt_at:       db "[DOS32X] Runtime at ", 0
+msg_serial_loader_loaded: db "[DOS32X] Loader loaded, applying SREL relocs", 13, 10, 0
+msg_serial_fail_loader: db "[DOS32X] FAIL: Cannot load LOADER.SRL", 13, 10, 0
+msg_serial_fail_srel:   db "[DOS32X] FAIL: SREL relocation failed", 13, 10, 0
+msg_serial_srel_start:  db "[DOS32X] SREL: parsing header...", 13, 10, 0
+msg_serial_srel_hdr:    db "[DOS32X] SREL: code_size=", 0
+msg_serial_srel_code:   db "[DOS32X] SREL: code at ", 0
+msg_serial_srel_relocs: db "[DOS32X] SREL: applying relocs", 13, 10, 0
+msg_serial_srel_done:   db "[DOS32X] SREL: done", 13, 10, 0
+msg_serial_srel_bad_magic: db "[DOS32X] SREL: bad magic", 13, 10, 0
+msg_rt_skip:            db "[DOS32X] Skipping runtime init (TODO)", 13, 10, 0
+msg_serial_fail_open:   db "[DOS32X] FAIL: Cannot open RUNTIME.D32X", 13, 10, 0
+msg_serial_fail_size:   db "[DOS32X] FAIL: Cannot get file size", 13, 10, 0
+msg_serial_fail_read:   db "[DOS32X] FAIL: Cannot read file", 13, 10, 0
+msg_dbg_xfer:           db "[DOS32X] xfer_segment=", 0
+msg_dbg_esdi:           db "[DOS32X] ES:DI=", 0
+msg_dbg_dpmi_ret:       db "[DOS32X] DPMI 0300 returned", 13, 10, 0
+msg_dbg_fail_carry:     db "[DOS32X] FAIL: Carry set", 13, 10, 0
+msg_dbg_fail_flags:     db "[DOS32X] FAIL: Flags carry", 13, 10, 0
+msg_dbg_fname:          db "[DOS32X] Filename in xfer: ", 0
+msg_dbg_dos_err:        db "[DOS32X] DOS error code: ", 0
+msg_dbg_regs:           db "[DOS32X] dpmi_regs: ", 0
 msg_dbg_ax:             db "AX=", 0
 msg_dbg_ds:             db "DS=", 0
 msg_dbg_dx:             db "DX=", 0
-msg_dbg_size_entry:     db "[D32] get_file_size handle=", 0
-msg_dbg_size_regs:      db "[D32] seek AX:BX=", 0
-msg_dbg_size_dpmi:      db "[D32] seek DPMI returned", 13, 10, 0
-msg_dbg_size_fail:      db "[D32] seek DPMI FAIL", 13, 10, 0
-msg_dbg_size_err:       db "[D32] seek err AX:FLAGS=", 0
-msg_dbg_read_entry:     db "[D32] read_file handle=", 0
-msg_dbg_read_full:      db "[D32] regs EDI:ESI:EBP:res=", 0
-msg_dbg_read_regs:      db "[D32] regs BX:DX:CX:AX=", 0
-msg_dbg_read_segs:      db "[D32] segs FL:ES:DS:FS:GS=", 0
-msg_dbg_read_esdi:      db "[D32] read ES:DI=", 0
-msg_dbg_read_seek:      db "[D32] seek to start...", 0
-msg_dbg_read_seek_ok:   db "[D32] seek OK", 0
-msg_dbg_read_seek_fail: db "[D32] seek FAILED", 0
-msg_dbg_read_seek2:     db "[D32] seek ES:DI=", 0
-msg_dbg_read_ok:        db "[D32] Read complete, bytes=", 0
+msg_dbg_size_entry:     db "[DOS32X] get_file_size handle=", 0
+msg_dbg_size_regs:      db "[DOS32X] seek AX:BX=", 0
+msg_dbg_size_dpmi:      db "[DOS32X] seek DPMI returned", 13, 10, 0
+msg_dbg_size_fail:      db "[DOS32X] seek DPMI FAIL", 13, 10, 0
+msg_dbg_size_err:       db "[DOS32X] seek err AX:FLAGS=", 0
+msg_dbg_read_entry:     db "[DOS32X] read_file handle=", 0
+msg_dbg_read_full:      db "[DOS32X] regs EDI:ESI:EBP:res=", 0
+msg_dbg_read_regs:      db "[DOS32X] regs BX:DX:CX:AX=", 0
+msg_dbg_read_segs:      db "[DOS32X] segs FL:ES:DS:FS:GS=", 0
+msg_dbg_read_esdi:      db "[DOS32X] read ES:DI=", 0
+msg_dbg_read_seek:      db "[DOS32X] seek to start...", 0
+msg_dbg_read_seek_ok:   db "[DOS32X] seek OK", 0
+msg_dbg_read_seek_fail: db "[DOS32X] seek FAILED", 0
+msg_dbg_read_seek2:     db "[DOS32X] seek ES:DI=", 0
+msg_dbg_read_ok:        db "[DOS32X] Read complete, bytes=", 0
 
 ; Loader and runtime filenames
 loader_filename:  db "LOADER.SRL", 0
-runtime_filename: db "RUNTIME.D32", 0
+runtime_filename: db "RUNTIME.D32X", 0
 
 ; State
 d32_initialized:    db 0
@@ -2996,8 +2996,8 @@ loader_entry:       dw 0            ; Entry offset in loader
 loader_file_size:   dd 0            ; Total LOADER.SRL file size
 
 ; Runtime D32 file (passed to loader)
-runtime_file_base:  dd 0            ; Where RUNTIME.D32 file is loaded
-runtime_file_size:  dd 0            ; Size of RUNTIME.D32 file
+runtime_file_base:  dd 0            ; Where RUNTIME.D32X file is loaded
+runtime_file_size:  dd 0            ; Size of RUNTIME.D32X file
 mem_info:           times 12 dd 0   ; DPMI memory info buffer (48 bytes)
 
 ; DPMI real-mode call structure (52 bytes)

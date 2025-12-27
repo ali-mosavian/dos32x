@@ -1,7 +1,7 @@
-; D32 Example Caller - Real Mode Application (New Library API)
+; DOS32X Example Caller - Real Mode Application (New Library API)
 ;
 ; This is an example real mode application that demonstrates how to use
-; the D32 library to load and call 32-bit library functions.
+; the DOS32X library to load and call 32-bit library functions.
 ;
 ; Uses INT 10h (BIOS) for printing since we're in PM after d32_init.
 ;
@@ -10,7 +10,7 @@
 ;
 ; Usage:
 ;   Requires CWSDPMI or other DPMI host
-;   Just run caller.com (it initializes D32 internally)
+;   Just run caller.com (it initializes DOS32X internally)
 
 [BITS 16]
 [ORG 0x100]
@@ -342,16 +342,16 @@ print_number:
     ret
 
 ; ============================================================================
-; Include D32 Library Implementation
+; Include DOS32X Library Implementation
 ; ============================================================================
-; This includes the full d32lib.asm which provides:
-;   d32_init    - Initialize D32 (enters PM, loads RUNTIME.BIN)
-;   d32_load    - Load a D32 library
+; This includes the full dos32xlib.asm which provides:
+;   d32_init    - Initialize DOS32X (enters PM, loads RUNTIME.D32X)
+;   d32_load    - Load a D32X library
 ;   d32_get_func - Get real-mode callable function pointer
 ;   d32_unload  - Unload a library
-;   d32_exit    - Clean up D32
+;   d32_exit    - Clean up DOS32X
 
-%include "d32lib.asm"
+%include "dos32xlib.asm"
 
 ; ============================================================================
 ; Caller's Data (null-terminated for INT 10h)
@@ -359,14 +359,14 @@ print_number:
 
 section .data
 
-caller_banner:     db "D32 Caller Demo (Library API)", 13, 10
-                   db "=============================", 13, 10, 0
+caller_banner:     db "DOS32X Caller Demo (Library API)", 13, 10
+                   db "================================", 13, 10, 0
 
-caller_init:       db "Initializing D32...", 13, 10, 0
-caller_init_ok:    db "D32 initialized.", 13, 10, 0
-caller_init_fail:  db "D32 init failed. Error: ", 0
+caller_init:       db "Initializing DOS32X...", 13, 10, 0
+caller_init_ok:    db "DOS32X initialized.", 13, 10, 0
+caller_init_fail:  db "DOS32X init failed. Error: ", 0
 
-caller_loading:    db "Loading MATHLIB.D32...", 13, 10, 0
+caller_loading:    db "Loading MATHLIB.D32X...", 13, 10, 0
 caller_loaded:     db "Library loaded.", 13, 10, 0
 caller_load_fail:  db "Failed to load library.", 13, 10, 0
 
@@ -385,7 +385,7 @@ caller_unloading:  db "Unloading library...", 13, 10, 0
 caller_done:       db "Done.", 13, 10, 0
 
 ; Library and function names
-mathlib_name:   db "MATHLIB.D32", 0
+mathlib_name:   db "MATHLIB.D32X", 0
 add_name:       db "add", 0
 multiply_name:  db "multiply", 0
 

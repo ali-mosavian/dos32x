@@ -1,10 +1,10 @@
 /*
- * D32 Packer - Converts ELF32 object files to D32 format
+ * DOS32X Packer - Converts ELF32 object files to D32X format
  *
- * Usage: d32pack input.o [-o output.d32] [-e entry_symbol]
+ * Usage: dos32xpack input.o [-o output.d32x] [-e entry_symbol]
  *
  * This tool reads an ELF32 relocatable object file and produces
- * a D32 binary suitable for loading by the D32 runtime.
+ * a D32X binary suitable for loading by the DOS32X runtime.
  */
 
 #include <stdio.h>
@@ -451,7 +451,7 @@ static bool parse_elf(void) {
 }
 
 /* ========================================================================== */
-/* D32 Generation */
+/* D32X Generation */
 /* ========================================================================== */
 
 /* Track layout for final output */
@@ -473,7 +473,7 @@ static int find_symbol_by_name(const char *name) {
     return -1;
 }
 
-static void generate_d32(const char *output_path) {
+static void generate_d32x(const char *output_path) {
     /* Reserve space for header */
     d32_header_t hdr;
     memset(&hdr, 0, sizeof(hdr));
@@ -684,7 +684,7 @@ static void generate_d32(const char *output_path) {
         output_write(&d32r, sizeof(d32r));
         reloc_count++;
 
-        printf("D32 Reloc: offset=0x%x section=%d target=%d\n", 
+        printf("D32X Reloc: offset=0x%x section=%d target=%d\n", 
                d32r.offset, d32r.section, d32r.target);
     }
 
@@ -764,7 +764,7 @@ static void generate_d32(const char *output_path) {
     fwrite(output_buffer, 1, output_size, f);
     fclose(f);
 
-    printf("\nD32 file created: %s\n", output_path);
+    printf("\nD32X file created: %s\n", output_path);
     printf("  Code:    %u bytes at offset 0x%x\n", code_size, code_offset);
     printf("  Data:    %u bytes at offset 0x%x\n", data_size, data_offset);
     printf("  BSS:     %u bytes\n", bss_size_total);
@@ -779,10 +779,10 @@ static void generate_d32(const char *output_path) {
 /* ========================================================================== */
 
 static void usage(const char *prog) {
-    fprintf(stderr, "D32 Packer - Converts ELF32 object files to D32 format\n\n");
-    fprintf(stderr, "Usage: %s input.o [-o output.d32] [-e entry_symbol] [-l]\n\n", prog);
+    fprintf(stderr, "DOS32X Packer - Converts ELF32 object files to D32X format\n\n");
+    fprintf(stderr, "Usage: %s input.o [-o output.d32x] [-e entry_symbol] [-l]\n\n", prog);
     fprintf(stderr, "Options:\n");
-    fprintf(stderr, "  -o FILE    Output file (default: input.d32)\n");
+    fprintf(stderr, "  -o FILE    Output file (default: input.d32x)\n");
     fprintf(stderr, "  -e SYMBOL  Entry point symbol (default: _main)\n");
     fprintf(stderr, "  -l         Library mode (no entry point required)\n");
     exit(1);
@@ -820,14 +820,14 @@ int main(int argc, char **argv) {
             size_t len = dot - input_file;
             if (len > sizeof(buf) - 5) len = sizeof(buf) - 5;
             memcpy(buf, input_file, len);
-            strcpy(buf + len, ".d32");
+            strcpy(buf + len, ".d32x");
         } else {
-            snprintf(buf, sizeof(buf), "%s.d32", input_file);
+            snprintf(buf, sizeof(buf), "%s.d32x", input_file);
         }
         output_file = buf;
     }
 
-    printf("D32 Packer\n");
+    printf("DOS32X Packer\n");
     printf("Input:  %s\n", input_file);
     printf("Output: %s\n", output_file);
     printf("Entry:  %s\n\n", entry_symbol);
@@ -842,8 +842,8 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    /* Generate D32 */
-    generate_d32(output_file);
+    /* Generate D32X */
+    generate_d32x(output_file);
 
     return 0;
 }

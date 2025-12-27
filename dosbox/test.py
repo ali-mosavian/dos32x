@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Test D32 programs in DOSBox with DPMI support.
+"""Test DOS32X programs in DOSBox with DPMI support.
 
 NOTE: CWSDPMI has known compatibility issues with DOSBox and DOSBox-X.
 The "Protected mode not accessible" and "Descriptors exhausted" errors
@@ -10,7 +10,7 @@ For testing DPMI functionality, you may need:
 2. QEMU with FreeDOS (has better hardware emulation)
 3. A different DPMI host (like HDPMI32)
 
-The D32 runtime code itself is correct - only the testing environment
+The DOS32X runtime code itself is correct - only the testing environment
 has DPMI compatibility issues.
 """
 
@@ -396,7 +396,7 @@ def ensure_cwsdpmi() -> bool:
 
 @dataclass(frozen=True)
 class TestResult:
-    """Result of running a D32 program."""
+    """Result of running a DOS32X program."""
 
     success: bool
     output: str
@@ -423,19 +423,19 @@ D:\\CWSDPMI.EXE -p
 IF ERRORLEVEL 1 ECHO DPMI load failed >> D:\\OUTPUT.TXT
 IF ERRORLEVEL 1 ECHO DPMI load failed
 
-REM Run D32LOAD.COM without args to install TSR
+REM Run DOS32X.COM without args to install TSR
 ECHO.
-ECHO Installing D32 TSR...
+ECHO Installing DOS32X TSR...
 ECHO. >> D:\\OUTPUT.TXT
-ECHO Installing D32 TSR... >> D:\\OUTPUT.TXT
+ECHO Installing DOS32X TSR... >> D:\\OUTPUT.TXT
 ECHO ========================
 ECHO ======================== >> D:\\OUTPUT.TXT
-D:\\D32LOAD.COM
+D:\\DOS32X.COM
 SET EXITCODE=%ERRORLEVEL%
 ECHO ========================
 ECHO ======================== >> D:\\OUTPUT.TXT
-ECHO D32LOAD returned: %EXITCODE%
-ECHO D32LOAD returned: %EXITCODE% >> D:\\OUTPUT.TXT
+ECHO DOS32X returned: %EXITCODE%
+ECHO DOS32X returned: %EXITCODE% >> D:\\OUTPUT.TXT
 
 REM Capture video buffer for debugging
 IF EXIST D:\\VDUMP.COM D:\\VDUMP.COM
@@ -462,7 +462,7 @@ IF EXIST D:\\OUTPUT.TXT DEL D:\\OUTPUT.TXT
 IF EXIST D:\\SCREEN.TXT DEL D:\\SCREEN.TXT
 
 REM Set up DPMI (permanent mode)
-ECHO D32 Bridge Test > D:\\OUTPUT.TXT
+ECHO DOS32X Bridge Test > D:\\OUTPUT.TXT
 ECHO Loading DPMI host...
 ECHO Loading DPMI host... >> D:\\OUTPUT.TXT
 D:\\CWSDPMI.EXE -p
@@ -471,10 +471,10 @@ IF ERRORLEVEL 1 ECHO DPMI load failed
 
 REM Install TSR first
 ECHO.
-ECHO Installing D32 TSR...
+ECHO Installing DOS32X TSR...
 ECHO. >> D:\\OUTPUT.TXT
-ECHO Installing D32 TSR... >> D:\\OUTPUT.TXT
-D:\\D32LOAD.COM
+ECHO Installing DOS32X TSR... >> D:\\OUTPUT.TXT
+D:\\DOS32X.COM
 ECHO TSR install returned: %ERRORLEVEL% >> D:\\OUTPUT.TXT
 
 REM Run test programs
@@ -493,8 +493,8 @@ EXIT
 """
 
 
-def generate_batch_file(d32_file: str, pause_at_end: bool = False) -> str:
-    """Generate DOS batch file to run D32 program."""
+def generate_batch_file(d32x_file: str, pause_at_end: bool = False) -> str:
+    """Generate DOS batch file to run DOS32X program."""
     # Note: DOS doesn't support 2>&1 redirection like Unix
     # CWSDPMI -p runs in permanent mode (stays resident)
     pause_cmd = "PAUSE" if pause_at_end else ""
@@ -513,14 +513,14 @@ D:\\CWSDPMI.EXE -p
 IF ERRORLEVEL 1 ECHO DPMI load failed >> D:\\OUTPUT.TXT
 IF ERRORLEVEL 1 ECHO DPMI load failed
 
-REM Run D32 program
+REM Run DOS32X program
 ECHO.
-ECHO Running {d32_file}...
+ECHO Running {d32x_file}...
 ECHO. >> D:\\OUTPUT.TXT
-ECHO Running {d32_file}... >> D:\\OUTPUT.TXT
+ECHO Running {d32x_file}... >> D:\\OUTPUT.TXT
 ECHO ========================
 ECHO ======================== >> D:\\OUTPUT.TXT
-D:\\D32LOAD.COM D:\\{d32_file}
+D:\\DOS32X.COM D:\\{d32x_file}
 SET EXITCODE=%ERRORLEVEL%
 ECHO ========================
 ECHO ======================== >> D:\\OUTPUT.TXT
@@ -535,17 +535,17 @@ EXIT
 """
 
 
-def run_d32_program(
-    d32_path: Path,
+def run_dos32x_program(
+    d32x_path: Path,
     timeout: int = 30,
     output_dir: Path | None = None,
     headless: bool = True,
 ) -> TestResult:
     """
-    Run a D32 program in DOSBox.
+    Run a DOS32X program in DOSBox.
 
     Args:
-        d32_path: Path to the .d32 file
+        d32x_path: Path to the .d32x file
         timeout: Maximum time in seconds
         output_dir: Optional output directory
 
@@ -569,12 +569,12 @@ def run_d32_program(
             duration_ms=0,
         )
 
-    # Check for d32load.com
-    d32load = BUILD_DIR / "d32load.com"
-    if not d32load.exists():
+    # Check for dos32x.com
+    dos32x_loader = BUILD_DIR / "dos32x.com"
+    if not dos32x_loader.exists():
         return TestResult(
             success=False,
-            output=f"d32load.com not found at {d32load}. Run 'make runtime' first.",
+            output=f"dos32x.com not found at {dos32x_loader}. Run 'make runtime' first.",
             exit_code=None,
             duration_ms=0,
         )
@@ -587,16 +587,16 @@ def run_d32_program(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # Copy files to work directory
-    work_d32 = output_dir / d32_path.name.upper()
-    work_d32.write_bytes(d32_path.read_bytes())
+    work_d32x = output_dir / d32x_path.name.upper()
+    work_d32x.write_bytes(d32x_path.read_bytes())
 
-    work_loader = output_dir / "D32LOAD.COM"
-    work_loader.write_bytes(d32load.read_bytes())
+    work_loader = output_dir / "DOS32X.COM"
+    work_loader.write_bytes(dos32x_loader.read_bytes())
 
-    # Copy RUNTIME.D32 (C runtime)
-    runtime_path = BUILD_DIR / "RUNTIME.D32"
+    # Copy RUNTIME.D32X (C runtime)
+    runtime_path = BUILD_DIR / "RUNTIME.D32X"
     if runtime_path.exists():
-        work_runtime = output_dir / "RUNTIME.D32"
+        work_runtime = output_dir / "RUNTIME.D32X"
         work_runtime.write_bytes(runtime_path.read_bytes())
 
     work_cwsdpmi = output_dir / "CWSDPMI.EXE"
@@ -611,7 +611,7 @@ def run_d32_program(
 
     # Generate batch file
     # In visible mode, pause at end so user can see output
-    batch_content = generate_batch_file(d32_path.name.upper(), pause_at_end=not headless)
+    batch_content = generate_batch_file(d32x_path.name.upper(), pause_at_end=not headless)
     batch_file = output_dir / "RUN.BAT"
     batch_file.write_text(batch_content, encoding="ascii")
 
@@ -698,8 +698,8 @@ def run_d32_program(
         if return_match:
             exit_code = int(return_match.group(1))
     
-    # If we see "Goodbye from D32!" in the video buffer, the program ran successfully
-    ran_to_completion = "Goodbye from D32!" in output_content
+    # If we see "Goodbye from DOS32X!" in the video buffer, the program ran successfully
+    ran_to_completion = "Goodbye from DOS32X!" in output_content
 
     # Determine success - program completed if we see the goodbye message
     success = ran_to_completion or exit_code == 0
@@ -713,7 +713,7 @@ def run_d32_program(
 
 
 def generate_init_test_batch(pause_at_end: bool = False) -> str:
-    """Generate DOS batch file to test new d32_init."""
+    """Generate DOS batch file to test new dos32x_init."""
     pause_cmd = "PAUSE" if pause_at_end else ""
     return f"""@ECHO OFF
 D:
@@ -748,7 +748,7 @@ def run_init_test(
     headless: bool = True,
 ) -> TestResult:
     """
-    Test the new d32_init (test_init.com with LOADER.SRL and RUNTIME.D32).
+    Test the new dos32x_init (test_init.com with LOADER.SRL and RUNTIME.D32X).
 
     Returns:
         TestResult with output and status
@@ -790,12 +790,12 @@ def run_init_test(
             duration_ms=0,
         )
 
-    # Check for RUNTIME.D32
-    runtime_d32 = BUILD_DIR / "RUNTIME.D32"
-    if not runtime_d32.exists():
+    # Check for RUNTIME.D32X
+    runtime_d32x = BUILD_DIR / "RUNTIME.D32X"
+    if not runtime_d32x.exists():
         return TestResult(
             success=False,
-            output=f"RUNTIME.D32 not found at {runtime_d32}",
+            output=f"RUNTIME.D32X not found at {runtime_d32x}",
             exit_code=None,
             duration_ms=0,
         )
@@ -817,7 +817,7 @@ def run_init_test(
     shutil.copy(DOSBOX_DIR / "CWSDPMI.EXE", output_dir / "CWSDPMI.EXE")
     shutil.copy(test_init, output_dir / "TINIT.COM")
     shutil.copy(loader_srl, output_dir / "LOADER.SRL")
-    shutil.copy(runtime_d32, output_dir / "RUNTIME.D32")
+    shutil.copy(runtime_d32x, output_dir / "RUNTIME.D32X")
 
     # Copy vdump if available (check both dosbox/ and build/)
     vdump = DOSBOX_DIR / "VDUMP.COM"
@@ -904,7 +904,7 @@ def run_init_test(
         exit_code = int(match.group(1))
 
     # Check for success
-    success_indicators = ["TEST PASSED", "D32 Ready", "In 16-bit PM"]
+    success_indicators = ["TEST PASSED", "DOS32X Ready", "In 16-bit PM"]
     success = any(ind in output_content for ind in success_indicators)
 
     return TestResult(
@@ -916,7 +916,7 @@ def run_init_test(
 
 
 def generate_lib_test_batch(pause_at_end: bool = False) -> str:
-    """Generate DOS batch file to test library bridge (caller.com + mathlib.d32)."""
+    """Generate DOS batch file to test library bridge (caller.com + mathlib.d32x)."""
     pause_cmd = "PAUSE" if pause_at_end else ""
     return f"""@ECHO OFF
 D:
@@ -1079,7 +1079,7 @@ def run_lib_test(
     headless: bool = True,
 ) -> TestResult:
     """
-    Test the library bridge (caller.com loads mathlib.d32 and calls functions).
+    Test the library bridge (caller.com loads mathlib.d32x and calls functions).
 
     Returns:
         TestResult with output and status
@@ -1120,20 +1120,20 @@ def run_lib_test(
             duration_ms=0,
         )
 
-    runtime_d32 = BUILD_DIR / "RUNTIME.D32"
-    if not runtime_d32.exists():
+    runtime_d32x = BUILD_DIR / "RUNTIME.D32X"
+    if not runtime_d32x.exists():
         return TestResult(
             success=False,
-            output=f"RUNTIME.D32 not found at {runtime_d32}",
+            output=f"RUNTIME.D32X not found at {runtime_d32x}",
             exit_code=None,
             duration_ms=0,
         )
 
-    mathlib = BUILD_DIR / "mathlib.d32"
+    mathlib = BUILD_DIR / "mathlib.d32x"
     if not mathlib.exists():
         return TestResult(
             success=False,
-            output=f"mathlib.d32 not found at {mathlib}",
+            output=f"mathlib.d32x not found at {mathlib}",
             exit_code=None,
             duration_ms=0,
         )
@@ -1160,8 +1160,8 @@ def run_lib_test(
     shutil.copy(DOSBOX_DIR / "CWSDPMI.EXE", output_dir / "CWSDPMI.EXE")
     shutil.copy(caller, output_dir / "CALLER.COM")
     shutil.copy(loader_srl, output_dir / "LOADER.SRL")
-    shutil.copy(runtime_d32, output_dir / "RUNTIME.D32")
-    shutil.copy(mathlib, output_dir / "MATHLIB.D32")
+    shutil.copy(runtime_d32x, output_dir / "RUNTIME.D32X")
+    shutil.copy(mathlib, output_dir / "MATHLIB.D32X")
 
     # Copy vdump if available
     vdump = DOSBOX_DIR / "VDUMP.COM"
@@ -1276,7 +1276,7 @@ def run_tsr_test(
     headless: bool = True,
 ) -> TestResult:
     """
-    Test TSR installation (d32load.com without args).
+    Test TSR installation (dos32x.com without args).
 
     Returns:
         TestResult with output and status
@@ -1298,11 +1298,11 @@ def run_tsr_test(
             duration_ms=0,
         )
 
-    d32load = BUILD_DIR / "d32load.com"
-    if not d32load.exists():
+    dos32x_loader = BUILD_DIR / "dos32x.com"
+    if not dos32x_loader.exists():
         return TestResult(
             success=False,
-            output=f"d32load.com not found at {d32load}. Run 'make runtime' first.",
+            output=f"dos32x.com not found at {dos32x_loader}. Run 'make runtime' first.",
             exit_code=None,
             duration_ms=0,
         )
@@ -1315,12 +1315,12 @@ def run_tsr_test(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # Copy files
-    work_loader = output_dir / "D32LOAD.COM"
-    work_loader.write_bytes(d32load.read_bytes())
+    work_loader = output_dir / "DOS32X.COM"
+    work_loader.write_bytes(dos32x_loader.read_bytes())
 
-    runtime_path = BUILD_DIR / "RUNTIME.D32"
+    runtime_path = BUILD_DIR / "RUNTIME.D32X"
     if runtime_path.exists():
-        work_runtime = output_dir / "RUNTIME.D32"
+        work_runtime = output_dir / "RUNTIME.D32X"
         work_runtime.write_bytes(runtime_path.read_bytes())
 
     work_cwsdpmi = output_dir / "CWSDPMI.EXE"
@@ -1396,8 +1396,8 @@ def run_tsr_test(
     tsr_installed = "INT D3h API installed" in output_content or "TSR resident" in output_content
     tsr_ready = "TSR protected mode ready" in output_content or "TSR runtime ready" in output_content
     
-    # Also check for "D32LOAD returned: 0"
-    exit_match = re.search(r"D32LOAD returned:\s*(\d+)", output_content)
+    # Also check for "DOS32X returned: 0"
+    exit_match = re.search(r"DOS32X returned:\s*(\d+)", output_content)
     exit_code = int(exit_match.group(1)) if exit_match else None
 
     success = tsr_installed or tsr_ready or exit_code == 0
@@ -1445,11 +1445,11 @@ def run_bridge_test(
             duration_ms=0,
         )
 
-    d32load = BUILD_DIR / "d32load.com"
-    if not d32load.exists():
+    dos32x_loader = BUILD_DIR / "dos32x.com"
+    if not dos32x_loader.exists():
         return TestResult(
             success=False,
-            output=f"d32load.com not found at {d32load}. Run 'make runtime' first.",
+            output=f"dos32x.com not found at {dos32x_loader}. Run 'make runtime' first.",
             exit_code=None,
             duration_ms=0,
         )
@@ -1462,12 +1462,12 @@ def run_bridge_test(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # Copy required files
-    work_loader = output_dir / "D32LOAD.COM"
-    work_loader.write_bytes(d32load.read_bytes())
+    work_loader = output_dir / "DOS32X.COM"
+    work_loader.write_bytes(dos32x_loader.read_bytes())
 
-    runtime_path = BUILD_DIR / "RUNTIME.D32"
+    runtime_path = BUILD_DIR / "RUNTIME.D32X"
     if runtime_path.exists():
-        work_runtime = output_dir / "RUNTIME.D32"
+        work_runtime = output_dir / "RUNTIME.D32X"
         work_runtime.write_bytes(runtime_path.read_bytes())
 
     work_cwsdpmi = output_dir / "CWSDPMI.EXE"
@@ -1485,10 +1485,10 @@ def run_bridge_test(
         if prog_path.exists():
             (output_dir / prog.upper()).write_bytes(prog_path.read_bytes())
 
-    # Copy mathlib.d32 if it exists (commonly needed)
-    mathlib_path = BUILD_DIR / "mathlib.d32"
+    # Copy mathlib.d32x if it exists (commonly needed)
+    mathlib_path = BUILD_DIR / "mathlib.d32x"
     if mathlib_path.exists():
-        (output_dir / "MATHLIB.D32").write_bytes(mathlib_path.read_bytes())
+        (output_dir / "MATHLIB.D32X").write_bytes(mathlib_path.read_bytes())
 
     # Generate batch file
     batch_content = generate_bridge_test_batch(
@@ -1578,8 +1578,8 @@ def main() -> int:
     """CLI entry point."""
     import argparse
 
-    parser = argparse.ArgumentParser(description="Test D32 programs in DOSBox")
-    parser.add_argument("d32_file", nargs="?", help="Path to .d32 file to run")
+    parser = argparse.ArgumentParser(description="Test DOS32X programs in DOSBox")
+    parser.add_argument("d32x_file", nargs="?", help="Path to .d32x file to run")
     parser.add_argument(
         "--timeout",
         type=int,
@@ -1594,7 +1594,7 @@ def main() -> int:
     parser.add_argument(
         "--list",
         action="store_true",
-        help="List available .d32 files in build/",
+        help="List available .d32x files in build/",
     )
     parser.add_argument(
         "--setup",
@@ -1609,7 +1609,7 @@ def main() -> int:
     parser.add_argument(
         "--tsr",
         action="store_true",
-        help="Test TSR installation (d32load.com without args)",
+        help="Test TSR installation (dos32x.com without args)",
     )
     parser.add_argument(
         "--bridge",
@@ -1626,12 +1626,12 @@ def main() -> int:
     parser.add_argument(
         "--init-test",
         action="store_true",
-        help="Test new d32 init (test_init.com with LOADER.SRL + RUNTIME.D32)",
+        help="Test new d32 init (test_init.com with LOADER.SRL + RUNTIME.D32X)",
     )
     parser.add_argument(
         "--lib-test",
         action="store_true",
-        help="Test library bridge (caller.com + LOADER.SRL + RUNTIME.D32 + mathlib.d32)",
+        help="Test library bridge (caller.com + LOADER.SRL + RUNTIME.D32X + mathlib.d32x)",
     )
     parser.add_argument(
         "--serial-test",
@@ -1658,11 +1658,11 @@ def main() -> int:
         else:
             return 1
 
-        d32load = BUILD_DIR / "d32load.com"
-        if d32load.exists():
-            print(f"✓ d32load.com built")
+        dos32x_loader = BUILD_DIR / "dos32x.com"
+        if dos32x_loader.exists():
+            print(f"✓ dos32x.com built")
         else:
-            print(f"✗ d32load.com not found - run 'make runtime'")
+            print(f"✗ dos32x.com not found - run 'make runtime'")
             return 1
 
         print("\nEnvironment ready for testing!")
@@ -1670,13 +1670,13 @@ def main() -> int:
 
     # List mode
     if args.list:
-        d32_files = list(BUILD_DIR.glob("*.d32"))
-        if d32_files:
-            print("Available .d32 files:")
-            for f in d32_files:
+        d32x_files = list(BUILD_DIR.glob("*.d32"))
+        if d32x_files:
+            print("Available .d32x files:")
+            for f in d32x_files:
                 print(f"  {f.name}")
         else:
-            print("No .d32 files found in build/")
+            print("No .d32x files found in build/")
             print("Run 'make examples' to build")
         return 0
 
@@ -1728,7 +1728,7 @@ def main() -> int:
 
     # Library test mode (new architecture with caller.com)
     if args.lib_test:
-        print("Testing library bridge (caller.com + mathlib.d32)...")
+        print("Testing library bridge (caller.com + mathlib.d32x)...")
         if args.visible:
             print("(Running with visible DOSBox window - close window when done)")
         print("-" * 40)
@@ -1798,28 +1798,28 @@ def main() -> int:
             return 1
 
     # Run mode
-    if not args.d32_file:
+    if not args.d32x_file:
         # Default to hello.d32
-        d32_path = BUILD_DIR / "hello.d32"
-        if not d32_path.exists():
+        d32x_path = BUILD_DIR / "hello.d32"
+        if not d32x_path.exists():
             parser.print_help()
             return 1
     else:
-        d32_path = Path(args.d32_file)
-        if not d32_path.exists():
+        d32x_path = Path(args.d32x_file)
+        if not d32x_path.exists():
             # Try in build directory
-            d32_path = BUILD_DIR / args.d32_file
-            if not d32_path.exists():
-                print(f"Error: File not found: {args.d32_file}")
+            d32x_path = BUILD_DIR / args.d32x_file
+            if not d32x_path.exists():
+                print(f"Error: File not found: {args.d32x_file}")
                 return 1
 
-    print(f"Testing: {d32_path.name}")
+    print(f"Testing: {d32x_path.name}")
     if args.visible:
         print("(Running with visible DOSBox window - close window when done)")
     print("-" * 40)
 
-    result = run_d32_program(
-        d32_path,
+    result = run_dos32x_program(
+        d32x_path,
         timeout=args.timeout,
         output_dir=args.output_dir,
         headless=not args.visible,

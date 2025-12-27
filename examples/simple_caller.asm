@@ -1,4 +1,4 @@
-; Simple D32 caller test - just init and exit
+; Simple DOS32X caller test - just init and exit
 ; Uses INT 10h for PM-safe printing
 ;
 ; Build: nasm -f bin -Irt/ -Iinclude/ simple_caller.asm -o simple_caller.com
@@ -25,7 +25,7 @@ start:
     mov si, sc_init
     call print_string
     
-    ; Initialize D32
+    ; Initialize DOS32X
     call d32_init
     test ax, ax
     jnz .init_failed
@@ -100,11 +100,11 @@ print_hex16:
     pop ax
     ret
 
-; Include d32lib
-%include "d32lib.asm"
+; Include dos32xlib
+%include "dos32xlib.asm"
 
 section .data
-sc_banner: db "Simple D32 Test", 13, 10, 0
+sc_banner: db "Simple DOS32X Test", 13, 10, 0
 sc_init:   db "Calling d32_init...", 0
 sc_ok:     db "OK!", 13, 10, "=== TEST PASSED ===", 13, 10, 0
 sc_fail:   db "FAILED! Error: ", 0

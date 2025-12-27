@@ -1,18 +1,18 @@
 /*
- * D32 Minimal Loader
+ * DOS32X Minimal Loader
  *
  * This is a tiny loader (~4KB) that bootstraps the main runtime.
  * It is compiled to SREL format and can be loaded at any address.
  *
  * Features:
  * - Self-contained (no libc dependencies)
- * - Loads and relocates a D32 file (RUNTIME.D32)
+ * - Loads and relocates a D32X file (RUNTIME.D32X)
  * - Passes control to runtime's entry point
  *
- * The loader is called by d32lib.asm with:
+ * The loader is called by dos32xlib.asm with:
  *   _start(heap_base, heap_size, file_base, file_size)
  *
- * Where file_base points to RUNTIME.D32 already loaded in memory.
+ * Where file_base points to RUNTIME.D32X already loaded in memory.
  */
 
 #include "../include/d32.h"
@@ -96,18 +96,18 @@ static void *heap_alloc(heap_state_t *heap, uint32_t size) {
 }
 
 /* ========================================================================== */
-/* D32 Loader                                                                  */
+/* DOS32X Loader                                                               */
 /* ========================================================================== */
 
-/* Load and relocate a D32 file
+/* Load and relocate a D32X file
  *
  * heap: heap state for allocation
- * file_base: pointer to D32 file in memory
+ * file_base: pointer to D32X file in memory
  * code_base_out: receives the code section base address
  *
  * Returns: entry point address, or 0 on error
  */
-static uint32_t load_d32(heap_state_t *heap,
+static uint32_t load_d32x(heap_state_t *heap,
                          uint32_t file_base,
                          uint32_t *code_base_out,
                          uint32_t *data_base_out,
@@ -126,7 +126,7 @@ static uint32_t load_d32(heap_state_t *heap,
         return 0;
     }
 
-    serial_puts("LOADER: D32 valid, code=");
+    serial_puts("LOADER: D32X valid, code=");
     serial_hex(hdr->code_size);
     serial_puts(" data=");
     serial_hex(hdr->data_size);
@@ -233,13 +233,13 @@ static uint32_t load_d32(heap_state_t *heap,
 /*
  * _start - Loader entry point
  *
- * Called by d32lib.asm after loading LOADER.SRL and RUNTIME.D32
+ * Called by dos32xlib.asm after loading LOADER.SRL and RUNTIME.D32X
  *
  * Parameters:
  *   heap_base  - Start of available heap memory
  *   heap_size  - Size of heap in bytes
- *   file_base  - Linear address of RUNTIME.D32 file data
- *   file_size  - Size of RUNTIME.D32 file
+ *   file_base  - Linear address of RUNTIME.D32X file data
+ *   file_size  - Size of RUNTIME.D32X file
  *
  * Returns:
  *   0 on success (after runtime exits)
@@ -259,7 +259,7 @@ int _start(uint32_t heap_base, uint32_t heap_size,
     serial_putc('\r');
     serial_putc('\n');
     
-    serial_puts("\r\n=== D32 LOADER ===\r\n");
+    serial_puts("\r\n=== DOS32X LOADER ===\r\n");
     serial_puts("Heap: ");
     serial_hex(heap_base);
     serial_puts(" size ");
@@ -275,9 +275,9 @@ int _start(uint32_t heap_base, uint32_t heap_size,
 
     heap_init(&heap, loader_heap, loader_heap_size);
 
-    /* Load RUNTIME.D32 */
+    /* Load RUNTIME.D32X */
     uint32_t code_base, data_base, bss_base;
-    uint32_t entry = load_d32(&heap, file_base, &code_base, &data_base, &bss_base);
+    uint32_t entry = load_d32x(&heap, file_base, &code_base, &data_base, &bss_base);
 
     if (entry == 0) {
         serial_puts("LOADER: Failed to load runtime\r\n");
@@ -298,7 +298,7 @@ int _start(uint32_t heap_base, uint32_t heap_size,
     serial_hex(result);
     serial_puts("\r\n");
 
-    /* Return code_base on success (for d32lib.asm to set runtime_base)
+    /* Return code_base on success (for dos32xlib.asm to set runtime_base)
      * Return 0 on failure */
     if (result != 0) {
         return 0;  /* Runtime init failed */

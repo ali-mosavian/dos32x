@@ -1,15 +1,15 @@
 /*
- * D32 Hello World Example
+ * DOS32X Hello World Example
  *
- * This is a minimal 32-bit program that demonstrates the D32 runtime.
+ * This is a minimal 32-bit program that demonstrates the DOS32X runtime.
  * It prints a message and returns.
  *
  * Build:
  *   i386-elf-gcc -m32 -ffreestanding -nostdlib -c hello.c -o hello.o
- *   ../tools/d32pack hello.o -o hello.d32 -e _main
+ *   ../tools/dos32xpack hello.o -o hello.d32x -e _main
  *
  * Run:
- *   d32load.com hello.d32
+ *   dos32x.com hello.d32x
  */
 
 /* Forward declarations of libc functions */
@@ -22,20 +22,20 @@ extern void *memset(void *s, int c, unsigned int n);
 /*
  * Main entry point.
  *
- * This is called by the D32 runtime after loading and relocation.
+ * This is called by the DOS32X runtime after loading and relocation.
  * It runs in 32-bit protected mode with flat memory model.
  */
 int _main(void) {
     /* Print banner */
     puts("================================");
-    puts("  D32 Hello World");
+    puts("  DOS32X Hello World");
     puts("  32-bit Protected Mode");
     puts("================================");
     puts("");
 
     /* Print some info */
     puts("Hello from 32-bit protected mode!");
-    puts("This code was compiled with GCC and loaded by D32.");
+    puts("This code was compiled with GCC and loaded by DOS32X.");
     puts("");
 
     /* Test memory allocation */
@@ -65,7 +65,7 @@ int _main(void) {
     }
     puts("");
 
-    puts("Goodbye from D32!");
+    puts("Goodbye from DOS32X!");
     puts("");
 
     return 0;
