@@ -3,6 +3,64 @@
 A DPMI-based system for loading and executing 32-bit C code in DOS protected mode.
 D32 acts as a bridge allowing real-mode DOS programs to load and call 32-bit library functions.
 
+## Why D32? Modern GCC for DOS
+
+D32 enables you to write DOS programs using **modern GCC** (any version supporting `-m32`) instead of legacy 16-bit compilers like Turbo C or Watcom. This means:
+
+- **Modern C standards** - Use C99, C11, or even C17 features
+- **Modern tooling** - Use your regular development environment, debuggers, and build systems
+- **Cross-compilation** - Develop on macOS, Linux, or Windows; run in DOS/DOSBox
+- **Full 32-bit flat memory model** - Access up to 16MB of memory with simple pointers
+- **Standard ELF toolchain** - `x86_64-elf-gcc` produces standard ELF objects, converted to D32 format
+
+```
+    ┌──────────────────────────────────────────────────────────────────┐
+    │                    Development Workflow                          │
+    ├──────────────────────────────────────────────────────────────────┤
+    │                                                                  │
+    │   Your Machine (macOS/Linux/Windows)         DOS / DOSBox        │
+    │   ════════════════════════════════           ════════════        │
+    │                                                                  │
+    │   ┌─────────────┐                                                │
+    │   │  mycode.c   │  Write standard C code                         │
+    │   └──────┬──────┘                                                │
+    │          │                                                       │
+    │          ▼                                                       │
+    │   ┌─────────────┐                                                │
+    │   │ GCC -m32    │  Cross-compile with any modern GCC             │
+    │   │ (13.x, etc) │  brew install x86_64-elf-gcc                   │
+    │   └──────┬──────┘                                                │
+    │          │                                                       │
+    │          ▼                                                       │
+    │   ┌─────────────┐                                                │
+    │   │  mycode.o   │  Standard ELF32 object file                    │
+    │   └──────┬──────┘                                                │
+    │          │                                                       │
+    │          ▼                                                       │
+    │   ┌─────────────┐                                                │
+    │   │  d32pack    │  Convert to D32 format                         │
+    │   └──────┬──────┘                                                │
+    │          │                                                       │
+    │          ▼                                                       │
+    │   ┌─────────────┐         ┌─────────────┐                        │
+    │   │ mycode.d32  │ ──────► │   DOSBox    │  Run in DOS!           │
+    │   └─────────────┘         │ d32load.com │                        │
+    │                           └─────────────┘                        │
+    │                                                                  │
+    └──────────────────────────────────────────────────────────────────┘
+```
+
+### Comparison with Traditional DOS Development
+
+| Feature | Traditional (Turbo C, Watcom) | D32 + Modern GCC |
+|---------|-------------------------------|------------------|
+| C Standard | C89 (1989) | C17+ (2017+) |
+| Memory Model | 16-bit segmented, 640KB | 32-bit flat, 16MB+ |
+| Compiler | DOS-only, abandoned | Active, cross-platform |
+| Debugging | DOS debuggers only | GDB, modern tools |
+| Build System | Make for DOS | CMake, Ninja, etc. |
+| Editor/IDE | DOS editors | VS Code, vim, any |
+
 ## Architecture Overview
 
 ```
