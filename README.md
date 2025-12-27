@@ -6,7 +6,7 @@ DOS32X is a DPMI-based dynamic library loader that lets 16-bit real-mode DOS pro
 
 ## The Story
 
-This project is something I wanted to build over 20 years ago when I was coding in DOS and hitting the limitations of real mode—640KB memory, 16-bit math, no modern compiler optimizations. The idea of seamlessly calling 32-bit code from real mode was appealing, but implementing a robust mode-switching bridge seemed too daunting at the time.
+This project is something I wanted to build over 20 years ago when I was coding in DOS and hitting the limitations of real mode—640KB memory, 16-bit math, no modern compiler optimizations. The idea of seamlessly calling 32-bit code from real mode was appealing, but creating a custom linker, loader, and a robust mode-switching bridge seemed too daunting at the time.
 
 Two decades later, with modern tools and accumulated knowledge, I finally built it. DOS32X lets you write 32-bit library code using **any modern GCC** (with `-m32`), cross-compile from macOS/Linux/Windows, and call those functions transparently from real-mode DOS programs.
 
@@ -42,6 +42,7 @@ dos32x.com hello.d32x      # Run a 32-bit program directly
 - **Modern GCC** - Use any GCC version with `-m32` (13.x, 14.x, etc.)
 - **No DJGPP required** - Standard `x86_64-elf-gcc` cross-compiler works
 - **Modern C standards** - C99, C11, C17+ features available
+- **Any GCC frontend** - C++, Fortran, or other GCC frontends work too (with runtime support)
 - **Cross-compilation** - Develop on macOS, Linux, or Windows; run in DOS/DOSBox
 - **Minimal runtime** - Small loader (~2.5KB) + runtime (~19KB)
 - **32-bit flat memory** - Access all available extended memory (4GB addressable)
